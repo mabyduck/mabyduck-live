@@ -180,6 +180,19 @@ def test_hires_again_once_shifts_end_during_a_stall():
     assert api.added == [2]
 
 
+def test_stops_when_the_answer_feed_has_failed():
+    # A dead feed never takes answered slates out of the queue, so the queue would look like it
+    # keeps growing and every check would buy more raters.
+    api, experiment, clock = make()
+    queue(experiment, 60)
+    with experiment._lock:
+        experiment._error = ml.Error('GET live-slates: HTTP 404: Not found', 404)
+    experiment._scale()
+    experiment._scale()
+    assert api.added == []
+    assert 'feed' in experiment._stopped
+
+
 def test_stops_when_the_experiment_is_aborted():
     api, experiment, clock = make()
     api.status = 'aborted'

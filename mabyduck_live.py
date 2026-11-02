@@ -149,9 +149,10 @@ class Autoscale:
 
     Autoscaling counts only the slates pushed by the process that launched the experiment, and
     stops when that process exits; `Client.live_experiment` doesn't resume it. It stops adding
-    raters for good once the project is out of credits or over its spending limit, or the
-    experiment has `max_raters` places, and pauses while answers have stopped arriving although
-    raters are on shift (logged as a warning), since more raters wouldn't help.
+    raters for good once the project is out of credits or over its spending limit, the
+    experiment has `max_raters` places, or the answer feed has stopped on an error that `poll()`
+    raises, and pauses while answers have stopped arriving although raters are on shift (logged
+    as a warning), since more raters wouldn't help.
 
     Attributes:
         max_raters: The most places the experiment may have in total, counting those opened at
@@ -551,6 +552,14 @@ class LiveExperiment:
     def _scale(self) -> None:
         """Adds places if fewer raters are on shift or recruited than the waiting slates need."""
         settings = self._autoscale
+        with self._lock:
+            feed_error = self._error
+        if feed_error is not None:
+            # Without the feed no answer arrives, so every slate stays counted as waiting and each
+            # check would buy raters for a queue that only grows.
+            self._stopped = f'the answer feed stopped on an error ({feed_error})'
+            logger.warning('Autoscaling stopped: %s.', self._stopped)
+            return
         job = self.client.request('GET', self._path + '/')
         if job['status'] in ('aborted', 'closed', 'error'):
             self._stopped = f"the experiment's status is {job['status']}"
