@@ -109,7 +109,9 @@ class Client:
                                raters: int, shift_minutes: int,
                                concurrent_raters: int | None = None, title: str | None = None,
                                introduction: str | None = None, config: dict | None = None,
-                               hourly_rate_gbp: float | None = None) -> LiveExperiment:
+                               hourly_rate_gbp: float | None = None,
+                               exclude_jobs: Iterable[str] | None = None,
+                               cooldown_days: int | None = None) -> LiveExperiment:
         """Creates a live experiment and launches it, which starts recruiting and billing.
 
         Args:
@@ -127,9 +129,27 @@ class Client:
             config: The experiment's interface settings, such as
                 `{'pairwiseImage': {'allowTie': False}}`.
             hourly_rate_gbp: What raters are paid per hour. Defaults to the platform's rate.
+            exclude_jobs: Keeps out raters who worked on these earlier jobs, for example so that
+                raters who judged one round's images don't judge the next. Each is the id of a
+                job in this project, such as an earlier experiment's `LiveExperiment.job_id`.
+                Raters are blocked through each job's Prolific study, so a job that never ran
+                on Prolific excludes nobody. An id that doesn't name a job in this project
+                makes the launch fail.
+            cooldown_days: Keeps out raters of every job in this project that had raters in the
+                last this-many days, up to 3650. Use it instead of listing jobs when any
+                recent rater should stay out. Combines with `exclude_jobs`: a rater excluded by
+                either is kept out. 0 or None excludes nobody.
+
+        Both exclusions only work with Prolific rater pools, and only with pools that don't use
+        a Prolific filter set; launching such a pool with either one fails. They never exclude
+        this experiment's own raters.
 
         Returns:
             The launched experiment.
+
+        Raises:
+            Error: The API rejected the experiment, for example over an unknown job id in
+                `exclude_jobs`, or a rater pool that can't exclude raters.
         """
         experiment = {'type': type, 'name': name, 'question': question, 'title': title,
                       'introduction': introduction, 'config': config}
@@ -137,7 +157,9 @@ class Client:
         if concurrent_raters is not None:
             strategy['concurrent_raters'] = concurrent_raters
         job = {'rater_pool_id': rater_pool, 'num_sessions': raters, 'launch': True,
-               'strategy': strategy, 'hourly_rate_gbp': hourly_rate_gbp}
+               'strategy': strategy, 'hourly_rate_gbp': hourly_rate_gbp,
+               'exclude_jobs': list(exclude_jobs) if exclude_jobs is not None else None,
+               'cooldown_days': cooldown_days}
         body = {'experiment': {k: v for k, v in experiment.items() if v is not None},
                 'job': {k: v for k, v in job.items() if v is not None}}
         # Never retried: a retry after a lost response could launch, and pay for, a second pool.
