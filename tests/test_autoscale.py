@@ -158,6 +158,20 @@ def test_replaces_raters_whose_shift_is_about_to_end():
     assert api.added == [1]
 
 
+def test_a_shift_is_taken_to_start_before_its_first_answer():
+    # The shift clock starts when the session is created, up to a minute before the first
+    # answer. 150 s after that answer, s1's 5-minute shift may have only 90 s left: too little
+    # for a new rater to arrive, so s1 is replaced now.
+    api, experiment, clock = make()
+    keys = queue(experiment, 53)
+    answer(experiment, keys[0], 's1', T0, received_at=T0)
+    answer(experiment, keys[1], 's1', T0 + 140, received_at=T0 + 140)
+    clock.t = T0 + 150
+    experiment._scale()
+    assert experiment.staffing['have'] == 1
+    assert api.added == [1]
+
+
 def test_stops_hiring_while_answers_have_stopped():
     api, experiment, clock = make(FakeAPI(places=1))
     keys = queue(experiment, 31)

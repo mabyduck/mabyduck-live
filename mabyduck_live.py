@@ -91,6 +91,12 @@ MAX_ADD = 10
 # How late an answer can reach the feed, so a rater's time counts as rating only if slates
 # were waiting from just before their previous answer.
 FEED_DELAY = 10.0
+# A shift's clock starts when its session is created, before the rater reads the instructions,
+# so its first answer reaches the feed later: a median of 13 s and at most about a minute in a
+# run of 26 five-minute shifts, longer when raters arrive before the first slate. Each shift is
+# taken to have started this long before its first answer, so that its end is never estimated
+# late and its replacement is recruited in time.
+SHIFT_START_SECONDS = 60.0
 
 
 class Error(Exception):
@@ -334,6 +340,11 @@ class _Shift:
     first_seen: float  # When this process received the shift's first answer.
     last_seen: float  # When it received the latest one.
     last_rated: float  # When the server recorded the latest one.
+
+    def end(self, shift_seconds: float) -> float:
+        """When the shift is taken to end, counting from `SHIFT_START_SECONDS` before its first
+        answer."""
+        return self.first_seen - SHIFT_START_SECONDS + shift_seconds
 
 
 class LiveExperiment:
@@ -581,11 +592,11 @@ class LiveExperiment:
             # Shifts that end before a replacement could arrive. A shift past its end is left
             # in, since it will either finish shortly or have its place offered again.
             leaving = sum(
-                0 < shift.first_seen + self._shift_seconds - now <= LEAD_SECONDS
+                0 < shift.end(self._shift_seconds) - now <= LEAD_SECONDS
                 for session, shift in self._shifts.items() if session not in finished
             )
             on_shift = sum(
-                shift.first_seen + self._shift_seconds > now
+                shift.end(self._shift_seconds) > now
                 for session, shift in self._shifts.items() if session not in finished
             )
             quiet = self._last_answer is not None and now - self._last_answer > STALL_SECONDS
