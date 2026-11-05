@@ -116,6 +116,16 @@ def test_launch_with_autoscale_opens_two_places_and_allows_the_budget_at_once(ap
     assert api.created['job']['strategy']['concurrent_raters'] == 100
 
 
+def test_launch_assumes_the_experiment_type_s_time_per_slate_unless_given(api):
+    common = dict(name='n', question='q', rater_pool='p', shift_minutes=5)
+    cases = [('pairwise_audio', None, 30), ('mushra', None, 79),
+             ('inpainting_image', None, 20), ('pairwise_audio', 45, 45)]
+    for kind, given, expected in cases:
+        autoscale = ml.Autoscale(max_raters=10, seconds_per_slate=given)
+        with api.launch_live_experiment(kind, autoscale=autoscale, **common) as experiment:
+            assert experiment._autoscale.seconds_per_slate == expected
+
+
 def test_launch_rejects_conflicting_settings(api):
     autoscale = ml.Autoscale(max_raters=10)
     common = dict(name='n', question='q', rater_pool='p', shift_minutes=5)
@@ -128,6 +138,8 @@ def test_launch_rejects_conflicting_settings(api):
         api.launch_live_experiment('pairwise_audio', **common)  # No raters, no autoscale.
     with pytest.raises(ValueError):
         ml.Autoscale(max_raters=10, drain_minutes=0)
+    with pytest.raises(ValueError):
+        ml.Autoscale(max_raters=10, seconds_per_slate=0)
 
 
 def test_paths_are_uploaded_and_urls_pass_through(tmp_path):

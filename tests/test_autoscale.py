@@ -176,13 +176,54 @@ def test_a_refused_purchase_stops_buying(make):
     assert 'refused' in experiment.staffing['stopped']
 
 
-def test_no_limit_on_raters_at_once_below_max_raters(make):
+def test_no_limit_on_raters_at_once_below_max_raters(make, monkeypatch):
     # 1000 slates × 12 s ÷ 5 min = 40 raters, bought at most 10 a check.
+    monkeypatch.setattr(ml, 'MAX_UNTAKEN', None)
     api, experiment, clock = make(max_raters=60)
     queue(experiment, 1000)
     experiment._scale()
     assert experiment.staffing['needed'] == 40
     assert api.added == [10]
+
+
+def test_push_rate_term_staffs_steady_pushing(make, monkeypatch):
+    monkeypatch.setattr(ml, 'PUSH_RATE_WEIGHT', 1.0)
+    monkeypatch.setattr(ml, 'MAX_UNTAKEN', None)
+    api, experiment, clock = make()
+    for future in [experiment.push(ml.Slate('https://h/a.wav', 'https://h/b.wav'))
+                   for _ in range(50)]:
+        future.result(timeout=5)
+    advance(experiment, clock, T0 + 60)
+    experiment._scale()
+    # 50 slates in the first 60 s × 12 s = 10 raters, plus 50 waiting × 12 s ÷ 5 min = 2.
+    assert experiment.staffing['needed'] == 12
+    assert api.added == [10]
+    advance(experiment, clock, T0 + ml.PUSH_WINDOW + 61)
+    experiment._scale()
+    # Those pushes have left the window, so only the waiting slates count.
+    assert experiment.staffing['push_rate'] == 0
+    assert experiment.staffing['needed'] == 2
+
+
+def test_at_most_10_untaken_places_by_default(make):
+    api, experiment, clock = make()
+    queue(experiment, 1000)  # 40 raters needed.
+    experiment._scale()
+    assert api.added == [8]  # The 2 launch places are untaken too.
+
+
+def test_untaken_places_are_capped(make, monkeypatch):
+    monkeypatch.setattr(ml, 'MAX_UNTAKEN', 3)
+    api, experiment, clock = make()
+    keys = queue(experiment, 300)  # 300 × 12 s ÷ 5 min = 12 raters needed.
+    experiment._scale()
+    assert api.added == [1]  # The 2 launch places are untaken, so 1 more fits.
+    experiment._scale()
+    assert api.added == [1]
+    answer(experiment, keys[0], 's1', T0 + 30)  # A rater takes a place.
+    experiment._scale()
+    assert api.added == [1, 1]
+    assert experiment.staffing['untaken'] == 2  # Counted before this check's purchase.
 
 
 def test_stops_at_max_raters(make):
@@ -225,15 +266,16 @@ def test_a_shift_is_taken_to_start_before_its_first_answer(make):
 
 
 def test_replaces_raters_as_early_as_new_ones_took_to_arrive(make):
-    # Three places from launch at T0, whose raters started 4 minutes later. At T0 + 640 s their
-    # 10-minute shifts have 200 s left: longer than the 2-minute default lead, but shorter than
-    # the 4 minutes replacements took, so all three are replaced now.
+    # Three places from launch at T0, whose raters started 4 minutes later and rate a slate every
+    # 12 s. At T0 + 640 s their 10-minute shifts have 200 s left: longer than the 2-minute
+    # default lead, but shorter than the 4 minutes replacements took, so all three are replaced
+    # now.
     api, experiment, clock = make(places=3, shift_minutes=10)
     experiment._scale()
-    keys = queue(experiment, 81)
-    for i, session in enumerate(['s1', 's2', 's3']):
-        answer(experiment, keys[i], session, T0 + 300, received_at=T0 + 300)
-        answer(experiment, keys[3 + i], session, T0 + 630, received_at=T0 + 630)
+    keys = iter(queue(experiment, 159))
+    for t in range(300, 625, 12):  # 28 slates each, the last at T0 + 624.
+        for session in ['s1', 's2', 's3']:
+            answer(experiment, next(keys), session, T0 + t, received_at=T0 + t)
     advance(experiment, clock, T0 + 640)
     experiment._scale()
     assert experiment.staffing['lead_seconds'] == 240
@@ -295,7 +337,11 @@ def test_slates_pushed_after_an_idle_spell_are_not_a_stall(make):
     queue(experiment, 200)
     advance(experiment, clock, T0 + 370)
     experiment._scale()
-    assert api.added == [6]  # 200 × 12 s ÷ 5 min = 8 raters, less the 2 on shift.
+    # The 4 gaps of 20 s measured before the queue ran short, averaged with the 12 s default
+    # counted as 5, give (5 × 12 + 4 × 20) ÷ 9 = 15.6 s a slate. 200 × 15.6 s ÷ 5 min = 10.4, so
+    # 11 raters, less the 2 on shift.
+    assert experiment.staffing['seconds_per_slate'] == pytest.approx(140 / 9)
+    assert api.added == [9]
 
 
 def test_hires_again_once_shifts_end_during_a_stall(make):
@@ -410,6 +456,7 @@ def test_keeps_buying_once_every_place_is_taken(make):
 def test_time_per_slate_pools_raters_by_slate(make):
     # One rater takes 6 s a slate and the other 18 s, over the same 162 s. Together they rate
     # 36 slates in 324 rater-seconds: 9 s each. Averaging each rater's own mean would give 12.
+    # The 12 s default counts as 5 more slates: (5 × 12 + 324) ÷ 41.
     api, experiment, clock = make()
     keys = iter(queue(experiment, 500))
     with experiment._lock:
@@ -420,7 +467,7 @@ def test_time_per_slate_pools_raters_by_slate(make):
         answer(experiment, next(keys), session, T0 + t)
     with experiment._lock:
         assert len(experiment._gaps) == 36
-        assert experiment._seconds_per_slate() == pytest.approx(9.0)
+        assert experiment._seconds_per_slate() == pytest.approx(384 / 41)
 
 
 def test_time_spent_waiting_for_work_is_not_counted(make):
@@ -435,12 +482,17 @@ def test_time_spent_waiting_for_work_is_not_counted(make):
         assert experiment._seconds_per_slate() == 12.0  # Still the starting guess.
 
 
-def test_starting_guess_until_enough_answers(make):
+def test_measured_times_take_over_from_the_starting_guess_gradually(make):
+    # The 30 s guess counts as 5 measured gaps: 5 gaps of 10 s pull it halfway, to 20 s.
     api, experiment, clock = make(seconds_per_slate=30)
     keys = iter(queue(experiment, 100))
     with experiment._lock:
         experiment._last_short = T0 - 1000
-    for i in range(10):
-        answer(experiment, next(keys), 's1', T0 + 18 + 5 * i)
+    answer(experiment, next(keys), 's1', T0 + 18)
     with experiment._lock:
-        assert experiment._seconds_per_slate() == 30
+        assert experiment._seconds_per_slate() == 30  # One answer measures no gap yet.
+    for i in range(1, 6):
+        answer(experiment, next(keys), 's1', T0 + 18 + 10 * i)
+    with experiment._lock:
+        assert len(experiment._gaps) == 5
+        assert experiment._seconds_per_slate() == 20.0

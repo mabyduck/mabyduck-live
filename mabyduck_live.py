@@ -38,7 +38,7 @@ buy:
     experiment = mbd.launch_live_experiment(
         'pairwise_audio', name='My live experiment', question='Which audio clip do you prefer?',
         rater_pool=POOL_ID, shift_minutes=10, config={'pairwiseAudio': {'showReference': True}},
-        autoscale=mabyduck.Autoscale(max_raters=200, seconds_per_slate=30),
+        autoscale=mabyduck.Autoscale(max_raters=200),
     )
 
 A stimulus or reference is a file path (a `str` or `Path`), which is uploaded for you, or an
@@ -76,7 +76,7 @@ import uuid
 from collections import deque
 from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -125,10 +125,20 @@ MAX_CONCURRENT_RATERS = 100
 MAX_ADD = 10
 # Slates each rater holds: the rating page claims the next one while they rate the current one.
 SLATES_PER_RATER = 2
-# How many recent measurements of rater-time per slate are averaged, and how many are needed
-# before they replace `Autoscale.seconds_per_slate`.
+# Mean seconds per slate in past Mabyduck sessions, by experiment type.
+SECONDS_PER_SLATE = {
+    'pairwise_image': 12.0, 'acr_image': 7.0, 'binary_image': 7.0,
+    'pairwise_audio': 30.0, 'acr_audio': 16.0, 'binary_audio': 16.0, 'rank_audio': 46.0,
+    'mushra': 79.0,
+    'pairwise_video': 21.0, 'acr_video': 22.0, 'binary_video': 20.0, 'multi_acr_video': 30.0,
+    'multi_acr_embed': 147.0,
+}
+# Seconds per slate assumed for any other experiment type.
+DEFAULT_SECONDS_PER_SLATE = 20.0
+# Rater-time per slate is the mean of the last GAP_SAMPLE measured times together with
+# `Autoscale.seconds_per_slate`, which counts as PRIOR_WEIGHT of them.
 GAP_SAMPLE = 200
-MIN_GAPS = 20
+PRIOR_WEIGHT = 5
 # A rater who answered this recently, or within three slates' time, is taken to hold slates.
 ACTIVE_SECONDS = 120.0
 # How late an answer can reach the feed, so a rater's time counts as rating only if slates
@@ -152,6 +162,14 @@ STALL_SECONDS = 180.0
 # No answer yet, and slates waiting this long: recruiting may be waiting for approval, or no
 # rater may qualify, so more places would only open later, all at once.
 NO_ANSWER_SECONDS = 600.0
+# Experimental, off by default: weight on a push-rate term added to the raters needed, the
+# weight × slates queued per second over the last PUSH_WINDOW seconds × seconds per slate, so
+# steady pushing is staffed without a backlog building up first.
+PUSH_RATE_WEIGHT = 0.0
+PUSH_WINDOW = 300.0
+# The most places that may be bought but not yet taken by a rater, or None for no limit. More
+# open places barely speed up recruiting, and in a recruiting lull they would only fill late.
+MAX_UNTAKEN: int | None = 10
 # Set when the main thread finishes, before Python waits for queued uploads, so that a program
 # that ends without close() stops buying places then.
 _EXITING = threading.Event()
@@ -218,9 +236,9 @@ class Autoscale:
     and if it has fewer, it adds places for the difference, up to 10 a check, so a sudden burst
     is staffed over a few minutes. Only waiting slates count, so a loop that stops pushing once
     P slates are unanswered gets at most about P × seconds per slate ÷ (drain_minutes × 60)
-    raters. At the defaults that is one rater per 25 waiting image slates, so while 50 or fewer
-    slates wait it keeps at most about 2 raters on shift, and buys places to replace them as
-    their shifts end. Let the queue grow, or lower `drain_minutes`, to get more.
+    raters. For image pairs, at the defaults, that is one rater per 25 waiting slates, so while
+    50 or fewer slates wait it keeps at most about 2 raters on shift, and buys places to replace
+    them as their shifts end. Let the queue grow, or lower `drain_minutes`, to get more.
 
     Places are charged as they are added, at the same price per place as at launch. Each
     purchase is logged with its price, and each check with its arithmetic, at INFO level, which
@@ -231,12 +249,15 @@ class Autoscale:
     using the arrival times measured so far.
 
     Seconds per slate is measured from the answers: the time between a rater's consecutive
-    answers, counted only while slates were waiting for them, averaged over the last 200. It
-    covers everything a rater spends per slate, such as loading media and pauses, but not time
-    spent waiting for work.
+    answers, counted only while slates were waiting for them. It covers everything a rater
+    spends per slate, such as loading media and pauses, but not time spent waiting for work.
+    Each check averages the last 200 measured times together with `seconds_per_slate`, counted
+    as 5 measurements, so measured times take over gradually: once 5 are measured, they weigh as
+    much as `seconds_per_slate`.
 
     The count of raters the experiment has includes places it added that no rater has taken
-    yet, so slow recruiting never makes it buy the same places twice. Places can't be removed
+    yet, so slow recruiting never makes it buy the same places twice, and it keeps at most 10
+    places that no rater has taken, since more barely speed up recruiting. Places can't be removed
     while the experiment runs, so if you stop pushing while recruiting is slow, those places
     still fill later, and each of their raters is paid for a shift with nothing to rate. When
     you are done, abort the experiment in the app at `LiveExperiment.url`: aborting refunds
@@ -267,19 +288,21 @@ class Autoscale:
             up to 100.
         drain_minutes: How soon raters should get through the slates waiting. Lower recruits
             more raters sooner and keeps the queue shorter; higher pays for less idle time.
-        seconds_per_slate: The rater-time per slate to assume until 20 times between answers
-            have been measured. The default suits image pairs. Pairs of audio clips with a
-            reference were measured at about 25 to 40 s a slate, so pass about 30 for audio.
+        seconds_per_slate: The rater-time per slate to start from; measured times take over
+            from it gradually, as described above. Optional: it defaults to the mean in past
+            Mabyduck sessions of the experiment's type, such as 12 s for `'pairwise_image'` and
+            30 s for `'pairwise_audio'`, or 20 s for a type without one.
     """
 
     max_raters: int
     drain_minutes: float = 5.0
-    seconds_per_slate: float = 12.0
+    seconds_per_slate: float | None = None
 
     def __post_init__(self):
         if self.max_raters < 1:
             raise ValueError('max_raters must be at least 1.')
-        if self.drain_minutes <= 0 or self.seconds_per_slate <= 0:
+        if self.drain_minutes <= 0 or (self.seconds_per_slate is not None
+                                       and self.seconds_per_slate <= 0):
             raise ValueError('drain_minutes and seconds_per_slate must be positive.')
 
 
@@ -383,6 +406,9 @@ class Client:
                 raters = min(LAUNCH_PLACES, autoscale.max_raters)
             if raters > autoscale.max_raters:
                 raise ValueError('raters is more than autoscale.max_raters.')
+            if autoscale.seconds_per_slate is None:
+                seconds = SECONDS_PER_SLATE.get(type, DEFAULT_SECONDS_PER_SLATE)
+                autoscale = replace(autoscale, seconds_per_slate=seconds)
             # Prolific's limit on raters at once is fixed at launch, so it is set as high as the
             # budget could use. Setting it also keeps throttling of busy projects from lowering it.
             concurrent_raters = min(autoscale.max_raters, MAX_CONCURRENT_RATERS)
@@ -562,10 +588,14 @@ class LiveExperiment:
             experiment_id: The experiment's id.
             job_id: The id of its live job.
             since: A cursor saved from `cursor`. Answers up to it are skipped.
-            autoscale: Adds raters as slates pile up; see `Autoscale`.
+            autoscale: Adds raters as slates pile up; see `Autoscale`. Its `seconds_per_slate`
+                must be set.
             shift_minutes: How long each rater's shift lasts. Autoscaling reads it from the
                 experiment at every check, and uses this until the first.
         """
+        if autoscale is not None and autoscale.seconds_per_slate is None:
+            raise ValueError('Set autoscale.seconds_per_slate; launch_live_experiment fills it '
+                             'in from the experiment type.')
         self.client = client
         self.id = experiment_id
         self.job_id = job_id
@@ -595,6 +625,8 @@ class LiveExperiment:
         self._autoscale = autoscale
         self._shift_seconds = (shift_minutes or 0) * 60
         self._queued: set[str] = set()  # Pushed slates that reached the queue, unanswered.
+        self._launched = self._clock()
+        self._queue_times: deque[float] = deque()  # When recent slates reached the queue.
         self._shifts: dict[str, _Shift] = {}
         self._place_times: list[float] = []  # When each place was added, in order.
         self._last_add: float | None = self._clock()  # When places were last asked for.
@@ -631,8 +663,9 @@ class LiveExperiment:
         or recruited, less those about to leave), `places` (places so far), `added` (places
         this check bought; 0 if the purchase failed, or if its response was lost, in which case
         a later check's `places` shows any it bought), `lead_seconds` (how long before a
-        shift's end its rater is replaced), `held` (why this check held off buying, or None)
-        and `stopped` (why autoscaling stopped adding raters for good, or None). If autoscaling
+        shift's end its rater is replaced), `held` (why this check held off buying, or None),
+        `stopped` (why autoscaling stopped adding raters for good, or None), `push_rate`
+        (slates queued per second lately) and `untaken` (places no rater has taken). If autoscaling
         stops before a full check, only `time` and `stopped` are updated.
         """
         with self._lock:
@@ -783,6 +816,7 @@ class LiveExperiment:
         else:
             failure = None
             with self._lock:
+                self._queue_times.append(self._clock())
                 if key in self._pending and key not in self._delivered:
                     self._queued.add(key)
                     self._update_short(self._clock())
@@ -894,11 +928,12 @@ class LiveExperiment:
         shift.last_rated = max(shift.last_rated, rated)
 
     def _seconds_per_slate(self) -> float:
-        """Rater-time per slate: measured once there are enough answers. Call with the lock
-        held."""
-        if self._autoscale is None or len(self._gaps) >= MIN_GAPS:
+        """Rater-time per slate: the measured times averaged with the starting value, which
+        counts as PRIOR_WEIGHT of them. Call with the lock held."""
+        if self._autoscale is None:
             return sum(self._gaps) / len(self._gaps) if self._gaps else 0.0
-        return self._autoscale.seconds_per_slate
+        prior = self._autoscale.seconds_per_slate
+        return (PRIOR_WEIGHT * prior + sum(self._gaps)) / (PRIOR_WEIGHT + len(self._gaps))
 
     def _active(self, now: float) -> int:
         """Raters who answered recently, and so may hold slates. Call with the lock held."""
@@ -1005,9 +1040,15 @@ class LiveExperiment:
                     for session, shift in self._shifts.items() if session not in finished]
             leaving = sum(0 < t <= lead for t in left)
             on_shift = sum(t > 0 for t in left)
+            # Places no rater has taken: every unfinished place whose shift hasn't been seen.
+            untaken = max(0, places - len(finished) - len(left))
             held = self._hold(job['status'], now, waiting, on_shift, seconds)
+            while self._queue_times and self._queue_times[0] < now - PUSH_WINDOW:
+                self._queue_times.popleft()
+            push_rate = len(self._queue_times) / max(1.0, min(PUSH_WINDOW, now - self._launched))
 
-        needed = math.ceil(waiting * seconds / (settings.drain_minutes * 60))
+        needed = math.ceil(PUSH_RATE_WEIGHT * push_rate * seconds
+                           + waiting * seconds / (settings.drain_minutes * 60))
         needed = min(needed, MAX_CONCURRENT_RATERS)
         # Every place not yet finished is a rater on shift or one still to come.
         have = max(0, places - len(finished) - leaving)
@@ -1017,6 +1058,8 @@ class LiveExperiment:
             add = 0
         else:
             add = max(0, min(needed - have, MAX_ADD, settings.max_raters - places))
+            if MAX_UNTAKEN is not None:
+                add = min(add, max(0, MAX_UNTAKEN - untaken))
         if held and held != self._held:
             logger.warning('Autoscaling paused: %s.', held)
         self._held = held
@@ -1031,7 +1074,8 @@ class LiveExperiment:
         with self._lock:
             self._staffing = {'time': now, 'waiting': waiting, 'seconds_per_slate': seconds,
                               'needed': needed, 'have': have, 'places': places, 'added': added,
-                              'lead_seconds': lead, 'held': held, 'stopped': self._stopped}
+                              'lead_seconds': lead, 'held': held, 'stopped': self._stopped,
+                              'push_rate': push_rate, 'untaken': untaken}
 
     def _stop(self, reason: str, now: float) -> None:
         """Stops adding raters for good, and records why in `staffing` and the log. The first
@@ -1067,7 +1111,8 @@ class LiveExperiment:
                                     body={'num_sessions': count, 'token': costs['token']})
         except Error as e:
             if e.status == 402:
-                self._stop('the project is out of credits or over its spending limit', now)
+                self._stop('the project is out of credits or over its spending limit, buying '
+                           f'{count} places ({e})', now)
             elif e.status == 400:
                 # The API refuses for good: the experiment was aborted, or a limit was reached.
                 self._stop(f'the API refused to add places ({e})', now)
