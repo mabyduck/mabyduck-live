@@ -671,11 +671,11 @@ class LiveExperiment:
         with self._lock:
             return dict(self._staffing)
 
-    def push(self, slate: Slate) -> Future:
-        """Queues a slate for rating without waiting for it to upload.
+    def push(self, slates: Slate | Iterable[Slate]) -> Future | list[Future]:
+        """Queues slates for rating without waiting for them to upload.
 
-        The slate's files, meta and config are read right away, so you may change them, or
-        delete the files, once this returns. One of a few background threads then sends the
+        Each slate's files, meta and config are read right away, so you may change them, or
+        delete the files, once this returns. One of a few background threads then sends each
         slate in a request of its own, so slates upload in no particular order. Uploads run up
         to 4 at a time. The API takes about 100 requests a minute and reading answers uses up to
         30, so slates pushed faster than about 60 a minute wait their turn; none is dropped for
@@ -686,22 +686,30 @@ class LiveExperiment:
         thread runs never waits.
 
         Args:
-            slate: The slate to queue.
+            slates: A slate, or several (a list, say), queued in order.
 
         Returns:
-            A future that completes with None once the slate is queued. If the slate could not
-            be queued, for example over a file the API rejects, the failure is logged and the
-            future holds the `Error`, which `result()` raises. A slate given up on after its
-            retries may still have reached the queue, and then its answer still arrives.
-            Cancelling the future before its upload starts withdraws the slate.
+            For one slate, a future that completes with None once the slate is queued; for
+            several, a list of such futures in the same order. You may ignore them. If a slate
+            could not be queued, for example over a file the API rejects, the failure is logged
+            and its future holds the `Error`, which `result()` raises. A slate given up on after
+            its retries may still have reached the queue, and then its answer still arrives.
+            Cancelling a future before its upload starts withdraws its slate.
 
         Raises:
-            TypeError: The slate's meta or config holds something JSON can't encode, such as a
+            TypeError: A slate's meta or config holds something JSON can't encode, such as a
                 numpy integer or a date.
-            ValueError: The slate's meta or config holds NaN or infinity.
+            ValueError: A slate's meta or config holds NaN or infinity.
             OSError: A file can't be read, for example because its path is mistyped.
             RuntimeError: The experiment is closed.
+            When one slate of several raises, the slates before it are already queued.
         """
+        if isinstance(slates, Slate):
+            return self._push(slates)
+        return [self._push(slate) for slate in slates]
+
+    def _push(self, slate: Slate) -> Future:
+        """Queues one slate; see `push`."""
         if self._closed.is_set():
             raise RuntimeError('The experiment is closed.')
         # Fails here, rather than in an upload thread, and copies meta and config so that

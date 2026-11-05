@@ -32,6 +32,18 @@ def test_push_sends_each_slate_alone_with_its_files_inline(api, experiment, tmp_
     assert set(slate['meta']) == {'n', ml.META_KEY}
 
 
+def test_push_takes_one_slate_or_several(api, experiment):
+    one = experiment.push(urls(0))
+    assert one.result(timeout=5) is None
+    several = experiment.push([urls(1), urls(2)])
+    generated = experiment.push(urls(n) for n in (3, 4, 5))
+    assert len(several) == 2 and len(generated) == 3
+    for future in [*several, *generated]:
+        assert future.result(timeout=5) is None
+    assert sorted(body['slates'][0]['meta']['n'] for body in api.queued) == [0, 1, 2, 3, 4, 5]
+    assert all(len(body['slates']) == 1 for body in api.queued)
+
+
 def test_push_returns_before_uploads_finish_and_uploads_in_parallel(api, experiment):
     api.gate.clear()
     futures = [experiment.push(urls(n)) for n in range(6)]
