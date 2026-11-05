@@ -1,0 +1,46 @@
+import pytest
+from fakes import T0, Clock, FakeAPI
+
+import mabyduck_live as ml
+
+
+@pytest.fixture
+def api():
+    api = FakeAPI()
+    yield api
+    api.done.set()  # Releases feed requests the fake is holding.
+
+
+@pytest.fixture
+def experiment(api):
+    """An experiment without autoscaling, closed at the end of the test."""
+    experiment = ml.LiveExperiment(api, 'x1', 'j1')
+    yield experiment
+    api.gate.set()
+    experiment.close()
+
+
+@pytest.fixture
+def make(api):
+    """Makes autoscaled experiments run by a fake clock, launched at T0, and closes them."""
+    made = []
+
+    def make(places=2, shift_minutes=5, **settings):
+        api.places = places
+        api.shift_minutes = shift_minutes
+        autoscale = ml.Autoscale(**{'max_raters': 100, **settings})
+        experiment = ml.LiveExperiment(api, 'x1', 'j1', autoscale=autoscale,
+                                       shift_minutes=shift_minutes)
+        made.append(experiment)
+        clock = Clock()
+        with experiment._lock:
+            experiment._clock = clock
+            experiment._last_short = T0
+            experiment._last_add = T0
+            experiment._feed_ok = T0
+        return api, experiment, clock
+
+    yield make
+    api.gate.set()
+    for experiment in made:
+        experiment.close()

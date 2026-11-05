@@ -1,8 +1,35 @@
 # mabyduck-live
 
-Python client for Mabyduck live experiments: launch a live rater pool, push slates as you produce
-them, and poll for answers. Single module, `mabyduck_live.py`; its docstring is the usage guide.
+Python client for Mabyduck live experiments: launch a live experiment, push slates as you
+produce them, and poll for answers, with raters optionally recruited as slates pile up. The
+client is a single module, `mabyduck_live.py`, and its docstring is the usage guide.
 
-Requires Python 3.10+ and `requests`.
+## Install
 
-Run the tests with `uv run pytest`.
+It needs Python 3.10 or later and `requests`:
+
+    pip install requests
+
+Then copy `mabyduck_live.py` into your project, or run `pip install .` in this folder.
+
+Set `MABYDUCK_API_KEY` to your API key and `MABYDUCK_PROJECT` to your project's id, or pass
+them to `Client()`.
+
+`launch_live_experiment` needs the id of a rater pool. List the pools your project can use,
+with their ids, with `mbd.request('GET', '/rater-pools/', params={'scope': 'available'})`.
+
+## Status
+
+Live experiments are in production. Autoscaling is in development: it has been tested in four
+runs.
+
+- Expect 1 to 7 minutes before the first rater starts.
+- Once raters are working, slates are rated in about `drain_minutes`.
+- `max_raters` is your spending limit: every place is a paid shift.
+- When you are done, abort the experiment in the app (`experiment.url`); otherwise places
+  bought late still fill, and their raters are paid.
+- An experiment's settings, including its autoscaling, are fixed at launch.
+
+## Tests
+
+    uv run pytest

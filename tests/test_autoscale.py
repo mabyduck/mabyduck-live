@@ -1,79 +1,20 @@
 """Autoscaling against a fake API, driving the staffing check and the feed by hand."""
 
-import logging
-import time
+import itertools
+import threading
 from datetime import datetime, timezone
 
 import pytest
+from fakes import T0, wait_for
 
 import mabyduck_live as ml
 
-T0 = 1_800_000_000.0  # An arbitrary start time, in seconds since the epoch.
-
-
-class FakeAPI(ml.Client):
-    """Answers the endpoints autoscaling uses, and records what it was asked to buy."""
-
-    def __init__(self, places: int = 2):
-        super().__init__(api_key='key', project='p1')
-        self.places = places
-        self.finished: list[str] = []
-        self.status = 'active'
-        self.added: list[int] = []
-        self.fail_add: int | str | None = None
-        self.created: dict | None = None
-
-    def request(self, method, path, *, body=None, params=None, timeout=60, retries=6):
-        if path.endswith('/live-slates/'):
-            time.sleep(0.05)
-            return {'results': [], 'cursor': None}
-        if path.endswith('/queue/'):
-            return None
-        if path == '/workflows/create/':
-            self.created = body
-            return {'experiment': {'id': 'x1'}, 'job': {'id': 'j1'}}
-        if path == '/experiments/x1/jobs/j1/':
-            return {'status': self.status, 'num_sessions': self.places}
-        if path == '/experiments/x1/sessions/':
-            return [{'id': s, 'job_id': 'j1'} for s in self.finished]
-        if path == '/experiments/x1/jobs/j1/costs/':
-            return {'token': 'signed'}
-        if path == '/experiments/x1/jobs/j1/add-sessions/':
-            assert retries == 0, 'buying must never be retried'
-            assert body['token'] == 'signed'
-            if self.fail_add == 402:
-                raise ml.Error('out of credits', 402)
-            self.places += body['num_sessions']
-            self.added.append(body['num_sessions'])
-            if self.fail_add == 'lost':
-                raise ml.Error('connection reset after the server took the request')
-            return {'num_sessions': self.places}
-        raise AssertionError(f'unexpected request {method} {path}')
-
-
-class Clock:
-    def __init__(self):
-        self.t = T0
-
-    def __call__(self):
-        return self.t
-
-
-def make(api=None, **settings):
-    api = api or FakeAPI()
-    settings = {'max_raters': 100, 'max_concurrent_raters': 20, **settings}
-    experiment = ml.LiveExperiment(api, 'x1', 'j1', autoscale=ml.Autoscale(**settings),
-                                   shift_minutes=5)
-    clock = Clock()
-    experiment._clock = clock
-    with experiment._lock:
-        experiment._last_short = T0
-    return api, experiment, clock
+_KEYS = itertools.count()
 
 
 def queue(experiment, n):
     """Puts n slates in the queue, as if pushed and uploaded."""
-    keys = [f'k{len(experiment._pending) + len(experiment._answers) + i}' for i in range(n)]
+    keys = [f'k{next(_KEYS)}' for _ in range(n)]
     with experiment._lock:
         experiment._pending.update(keys)
         experiment._queued.update(keys)
@@ -89,24 +30,47 @@ def answer(experiment, key, session, rated_at, received_at=None):
         experiment._ingest([item], rated_at + 1 if received_at is None else received_at)
 
 
-def test_hires_for_the_waiting_slates():
+def advance(experiment, clock, t):
+    """Moves the clock to t, with the answer feed responding until then."""
+    clock.t = t
+    with experiment._lock:
+        experiment._feed_ok = t
+
+
+def test_hires_for_the_waiting_slates(make):
     # 60 slates × 12 s ÷ 5 min = 2.4, so 3 raters; the 2 places from launch leave 1 to buy.
     api, experiment, clock = make()
     queue(experiment, 60)
     experiment._scale()
     assert api.added == [1]
     assert experiment.staffing['needed'] == 3
+    assert experiment.staffing['added'] == 1
 
 
-def test_places_not_yet_taken_count_as_raters():
-    api, experiment, clock = make(FakeAPI(places=5))
+def test_only_uploaded_slates_are_waiting(make):
+    # Uploads that end up failing would otherwise buy raters for an empty queue.
+    api, experiment, clock = make()
+    api.gate.clear()
+    futures = [experiment.push(ml.Slate('https://h/a.wav', 'https://h/b.wav')) for _ in range(60)]
+    experiment._scale()
+    assert experiment.staffing['waiting'] == 0
+    api.gate.set()
+    for future in futures:
+        future.result(timeout=5)
+    experiment._scale()
+    assert experiment.staffing['waiting'] == 60
+    assert api.added == [1]  # 60 slates × 12 s ÷ 5 min = 3 raters, less the 2 places.
+
+
+def test_places_not_yet_taken_count_as_raters(make):
+    api, experiment, clock = make(places=5)
     queue(experiment, 60)
     experiment._scale()
     experiment._scale()
     assert api.added == []
 
 
-def test_a_purchase_whose_response_was_lost_is_not_repeated():
+def test_a_purchase_whose_response_was_lost_is_not_repeated(make):
     api, experiment, clock = make()
     api.fail_add = 'lost'
     queue(experiment, 60)
@@ -115,50 +79,138 @@ def test_a_purchase_whose_response_was_lost_is_not_repeated():
     assert api.added == [1]
 
 
-def test_running_out_of_credits_stops_buying():
+def test_a_purchase_that_fails_otherwise_is_tried_again_at_the_next_check(make):
+    # Only 400 and 402 stop buying for good; other failures neither stop nor hold it.
+    api, experiment, clock = make()
+    api.fail_add = 403
+    queue(experiment, 60)
+    experiment._scale()
+    api.fail_add = None
+    experiment._scale()
+    assert api.added == [1]
+    assert experiment.staffing['held'] is None
+
+
+def test_close_waits_for_a_purchase_in_flight(make, monkeypatch):
+    # Once close() returns, no purchase can still be going through.
+    monkeypatch.setattr(ml, 'SCALE_INTERVAL', 0.01)
+    api, experiment, clock = make()
+    buying, release = threading.Event(), threading.Event()
+    request = api.request
+
+    def add_slowly(method, path, **kwargs):
+        if path.endswith('/add-sessions/'):
+            buying.set()
+            assert release.wait(5)
+        return request(method, path, **kwargs)
+
+    monkeypatch.setattr(api, 'request', add_slowly)
+    queue(experiment, 60)
+    assert buying.wait(5)
+    closer = threading.Thread(target=experiment.close)
+    closer.start()
+    closer.join(0.2)
+    assert closer.is_alive()
+    release.set()
+    closer.join(5)
+    assert not closer.is_alive()
+    assert api.added == [1]
+
+
+def test_close_while_the_price_is_fetched_buys_nothing(make, monkeypatch):
+    api, experiment, clock = make()
+    pricing, release = threading.Event(), threading.Event()
+    request = api.request
+
+    def price_slowly(method, path, **kwargs):
+        if path.endswith('/costs/'):
+            pricing.set()
+            assert release.wait(5)
+        return request(method, path, **kwargs)
+
+    monkeypatch.setattr(api, 'request', price_slowly)
+    queue(experiment, 60)
+    checker = threading.Thread(target=experiment._scale)
+    checker.start()
+    assert pricing.wait(5)
+    with experiment._uploaded:
+        experiment._closed.set()  # As close() does first.
+    release.set()
+    checker.join(5)
+    assert api.added == []
+    assert experiment.staffing['added'] == 0
+
+
+def test_stops_buying_once_the_program_is_ending(make, monkeypatch):
+    # A program that ends without close() waits for its queued uploads, but buys nothing more.
+    monkeypatch.setattr(ml, '_EXITING', threading.Event())
+    api, experiment, clock = make()
+    queue(experiment, 60)
+    ml._EXITING.set()
+    experiment._scale()
+    assert api.added == []
+
+
+def test_running_out_of_credits_stops_buying(make):
     api, experiment, clock = make()
     api.fail_add = 402
     queue(experiment, 60)
     experiment._scale()
+    assert experiment.staffing['added'] == 0
     api.fail_add = None
     experiment._scale()
     assert api.added == []
     assert 'credits' in experiment.staffing['stopped']
 
 
-def test_caps_on_raters_at_once_and_in_total():
-    api, experiment, clock = make(max_raters=5, max_concurrent_raters=8)
+def test_a_refused_purchase_stops_buying(make):
+    # An experiment aborted once every place was taken reports 'closed' or 'complete', not
+    # 'aborted', and the API refuses to add places to it.
+    api, experiment, clock = make()
+    api.fail_add = 400
+    queue(experiment, 60)
+    experiment._scale()
+    api.fail_add = None
+    experiment._scale()
+    assert api.added == []
+    assert 'refused' in experiment.staffing['stopped']
+
+
+def test_no_limit_on_raters_at_once_below_max_raters(make):
+    # 1000 slates × 12 s ÷ 5 min = 40 raters, bought at most 10 a check.
+    api, experiment, clock = make(max_raters=60)
     queue(experiment, 1000)
     experiment._scale()
-    assert experiment.staffing['needed'] == 8
+    assert experiment.staffing['needed'] == 40
+    assert api.added == [10]
+
+
+def test_stops_at_max_raters(make):
+    api, experiment, clock = make(max_raters=5)
+    queue(experiment, 1000)
+    experiment._scale()
     assert api.added == [3]  # Up to max_raters places in all.
     experiment._scale()
     assert api.added == [3]
     assert 'max_raters' in experiment.staffing['stopped']
 
 
-def test_dry_run_buys_nothing():
-    api, experiment, clock = make(dry_run=True)
-    queue(experiment, 60)
-    experiment._scale()
-    assert api.added == []
-    assert experiment.staffing['added'] == 1
-
-
-def test_replaces_raters_whose_shift_is_about_to_end():
+def test_replaces_raters_whose_shift_is_about_to_end(make):
     api, experiment, clock = make()
     keys = queue(experiment, 53)
     answer(experiment, keys[0], 's1', T0, received_at=T0)
     answer(experiment, keys[1], 's1', T0 + 200, received_at=T0 + 200)
-    clock.t = T0 + 210  # s1's 5-minute shift ends in 90 s, before a new rater could arrive.
+    # s1's 5-minute shift, counted from a minute before its first answer, ends in 30 s.
+    advance(experiment, clock, T0 + 210)
     experiment._scale()
-    # 51 waiting, less the slate s1 may hold: 50 × 12 s ÷ 5 min = 2 raters, and only the place
-    # nobody has taken yet counts.
+    # 51 waiting, less the 2 slates s1 may hold: 49 × 12 s ÷ 5 min = 2 raters, and only the
+    # place nobody has taken yet counts.
+    assert experiment.staffing['waiting'] == 49
     assert experiment.staffing['have'] == 1
     assert api.added == [1]
 
 
-def test_a_shift_is_taken_to_start_before_its_first_answer():
+def test_a_shift_is_taken_to_start_before_its_first_answer(make):
     # The shift clock starts when the session is created, up to a minute before the first
     # answer. 150 s after that answer, s1's 5-minute shift may have only 90 s left: too little
     # for a new rater to arrive, so s1 is replaced now.
@@ -166,35 +218,162 @@ def test_a_shift_is_taken_to_start_before_its_first_answer():
     keys = queue(experiment, 53)
     answer(experiment, keys[0], 's1', T0, received_at=T0)
     answer(experiment, keys[1], 's1', T0 + 140, received_at=T0 + 140)
-    clock.t = T0 + 150
+    advance(experiment, clock, T0 + 150)
     experiment._scale()
     assert experiment.staffing['have'] == 1
     assert api.added == [1]
 
 
-def test_stops_hiring_while_answers_have_stopped():
-    api, experiment, clock = make(FakeAPI(places=1))
+def test_replaces_raters_as_early_as_new_ones_took_to_arrive(make):
+    # Three places from launch at T0, whose raters started 4 minutes later. At T0 + 640 s their
+    # 10-minute shifts have 200 s left: longer than the 2-minute default lead, but shorter than
+    # the 4 minutes replacements took, so all three are replaced now.
+    api, experiment, clock = make(places=3, shift_minutes=10)
+    experiment._scale()
+    keys = queue(experiment, 81)
+    for i, session in enumerate(['s1', 's2', 's3']):
+        answer(experiment, keys[i], session, T0 + 300, received_at=T0 + 300)
+        answer(experiment, keys[3 + i], session, T0 + 630, received_at=T0 + 630)
+    advance(experiment, clock, T0 + 640)
+    experiment._scale()
+    assert experiment.staffing['lead_seconds'] == 240
+    # 75 waiting less the 6 slates raters may hold: 69 × 12 s ÷ 5 min = 3 raters, none staying.
+    assert experiment.staffing['waiting'] == 69
+    assert experiment.staffing['have'] == 0
+    assert api.added == [3]
+
+
+def test_replaces_raters_as_early_as_bought_places_took_to_fill(make):
+    # The launch places fill at once; places bought at t1 fill 200 s later, so 3 of the 5
+    # waits are 200 s.
+    api, experiment, clock = make(shift_minutes=10)
+    keys = iter(queue(experiment, 1000))
+    for session in ['s1', 's2']:
+        answer(experiment, next(keys), session, T0 + 60, received_at=T0 + 60)
+    t1 = T0 + 120
+    advance(experiment, clock, t1)
+    experiment._scale()  # Buys places at t1.
+    assert api.added
+    for session in ['s3', 's4', 's5']:
+        answer(experiment, next(keys), session, t1 + 260, received_at=t1 + 260)
+    advance(experiment, clock, t1 + 300)
+    experiment._scale()
+    assert experiment.staffing['lead_seconds'] == 200
+
+
+def test_lead_is_at_most_half_a_shift(make):
+    # Raters who took 8 minutes to arrive on 10-minute shifts: replacing them 8 minutes early
+    # would count nearly every rater as leaving, so the lead stops at 5 minutes.
+    api, experiment, clock = make(places=3, shift_minutes=10)
+    experiment._scale()
+    keys = queue(experiment, 3)
+    for i, session in enumerate(['s1', 's2', 's3']):
+        answer(experiment, keys[i], session, T0 + 540, received_at=T0 + 540)
+    with experiment._lock:
+        assert experiment._lead_seconds() == 300
+
+
+def test_stops_hiring_while_answers_have_stopped(make):
+    api, experiment, clock = make(places=1)
     keys = queue(experiment, 31)
     answer(experiment, keys[0], 's1', T0, received_at=T0)
-    clock.t = T0 + 200  # s1 is still on shift, but nothing has been rated for over 3 minutes.
+    advance(experiment, clock, T0 + 200)  # s1 is on shift, but nothing rated for 3 minutes.
     experiment._scale()
     assert experiment.staffing['needed'] > experiment.staffing['have']
     assert api.added == []
+    assert 'no answer has arrived' in experiment.staffing['held']
 
 
-def test_hires_again_once_shifts_end_during_a_stall():
+def test_slates_pushed_after_an_idle_spell_are_not_a_stall(make):
+    # Two raters empty the queue, then wait 4 minutes for the next batch: the silence before it
+    # arrived is not a stall.
+    api, experiment, clock = make(shift_minutes=10)
+    keys = queue(experiment, 10)
+    for i, key in enumerate(keys):
+        answer(experiment, key, f's{i % 2}', T0 + 10 * (i + 1))
+    clock.t = T0 + 340
+    queue(experiment, 200)
+    advance(experiment, clock, T0 + 370)
+    experiment._scale()
+    assert api.added == [6]  # 200 × 12 s ÷ 5 min = 8 raters, less the 2 on shift.
+
+
+def test_hires_again_once_shifts_end_during_a_stall(make):
     # The last rater's shift is over, so silence means nobody is there, not that raters are
     # stuck: keep recruiting.
-    api, experiment, clock = make(FakeAPI(places=1))
+    api, experiment, clock = make(places=1)
+    keys = queue(experiment, 31)
+    answer(experiment, keys[0], 's1', T0, received_at=T0)
+    api.finished = ['s1']
+    advance(experiment, clock, T0 + 400)
+    experiment._scale()
+    assert api.added == [2]
+
+
+def test_holds_while_the_answer_feed_is_silent(make):
+    # As above, but the feed has not responded since T0: the shifts that ended may have been
+    # rated through, so new raters would be bought blind. The feed's next response lifts the hold.
+    api, experiment, clock = make(places=1)
     keys = queue(experiment, 31)
     answer(experiment, keys[0], 's1', T0, received_at=T0)
     api.finished = ['s1']
     clock.t = T0 + 400
     experiment._scale()
+    assert api.added == []
+    assert 'feed' in experiment.staffing['held']
+    api.feed = [{'results': [], 'cursor': 'c1'}]
+    wait_for(lambda: experiment._fetched == 'c1')
+    experiment._scale()
     assert api.added == [2]
 
 
-def test_stops_when_the_answer_feed_has_failed():
+def test_holds_while_the_experiment_is_paused(make):
+    api, experiment, clock = make()
+    api.status = 'paused'
+    queue(experiment, 60)
+    experiment._scale()
+    assert api.added == []
+    assert experiment.staffing['held'] == 'the experiment is paused'
+    assert experiment.staffing['stopped'] is None
+    api.status = 'active'
+    experiment._scale()
+    assert api.added == [1]
+
+
+def test_holds_while_no_rater_arrives_until_a_first_answer(make):
+    # Nobody has answered 10 minutes after slates began waiting: the experiment may be waiting
+    # for approval, and places bought now would all open at once later.
+    api, experiment, clock = make()
+    keys = queue(experiment, 60)
+    advance(experiment, clock, T0 + 300)
+    experiment._scale()
+    assert api.added == [1]  # Still buying 5 minutes in.
+    advance(experiment, clock, T0 + 660)
+    queue(experiment, 200)
+    experiment._scale()
+    assert api.added == [1]
+    assert 'no answer has arrived' in experiment.staffing['held']
+    answer(experiment, keys[0], 's1', T0 + 665)
+    advance(experiment, clock, T0 + 670)
+    experiment._scale()
+    # 259 waiting less the 2 slates s1 may hold: 257 × 12 s ÷ 5 min = 11 raters; 3 places.
+    assert experiment.staffing['waiting'] == 257
+    assert api.added == [1, 8]
+
+
+def test_late_first_push_is_not_held(make):
+    # The 10 minutes count from when slates began waiting, so slates first pushed long after
+    # launch still get raters.
+    api, experiment, clock = make()
+    advance(experiment, clock, T0 + 700)
+    queue(experiment, 60)
+    advance(experiment, clock, T0 + 800)
+    experiment._scale()
+    assert api.added == [1]  # 60 slates × 12 s ÷ 5 min = 3 raters, less the 2 places.
+    assert experiment.staffing['held'] is None
+
+
+def test_stops_when_the_answer_feed_has_failed(make):
     # A dead feed never takes answered slates out of the queue, so the queue would look like it
     # keeps growing and every check would buy more raters.
     api, experiment, clock = make()
@@ -204,19 +383,31 @@ def test_stops_when_the_answer_feed_has_failed():
     experiment._scale()
     experiment._scale()
     assert api.added == []
-    assert 'feed' in experiment._stopped
+    assert 'feed' in experiment.staffing['stopped']
 
 
-def test_stops_when_the_experiment_is_aborted():
+def test_stops_when_the_experiment_is_aborted(make):
     api, experiment, clock = make()
-    api.status = 'aborted'
     queue(experiment, 60)
     experiment._scale()
-    assert api.added == []
-    assert experiment._stopped is not None
+    api.status = 'aborted'
+    queue(experiment, 200)
+    experiment._scale()
+    assert api.added == [1]
+    assert 'aborted' in experiment.staffing['stopped']
 
 
-def test_time_per_slate_pools_raters_by_slate():
+def test_keeps_buying_once_every_place_is_taken(make):
+    # Pools outside Prolific report 'closed' once every place is taken, which is when more are
+    # needed.
+    api, experiment, clock = make()
+    api.status = 'closed'
+    queue(experiment, 60)
+    experiment._scale()
+    assert api.added == [1]
+
+
+def test_time_per_slate_pools_raters_by_slate(make):
     # One rater takes 6 s a slate and the other 18 s, over the same 162 s. Together they rate
     # 36 slates in 324 rater-seconds: 9 s each. Averaging each rater's own mean would give 12.
     api, experiment, clock = make()
@@ -225,15 +416,14 @@ def test_time_per_slate_pools_raters_by_slate():
         experiment._last_short = T0 - 1000
     fast = [(t, 'fast') for t in range(18, 181, 6)]
     slow = [(t, 'slow') for t in range(18, 181, 18)]
-    events = sorted(fast + slow)
-    for t, session in events:
+    for t, session in sorted(fast + slow):
         answer(experiment, next(keys), session, T0 + t)
     with experiment._lock:
         assert len(experiment._gaps) == 36
         assert experiment._seconds_per_slate() == pytest.approx(9.0)
 
 
-def test_time_spent_waiting_for_work_is_not_counted():
+def test_time_spent_waiting_for_work_is_not_counted(make):
     api, experiment, clock = make()
     first = queue(experiment, 1)
     answer(experiment, first[0], 's1', T0 + 1)  # The queue is now empty, so s1 waits.
@@ -245,7 +435,7 @@ def test_time_spent_waiting_for_work_is_not_counted():
         assert experiment._seconds_per_slate() == 12.0  # Still the starting guess.
 
 
-def test_starting_guess_until_enough_answers():
+def test_starting_guess_until_enough_answers(make):
     api, experiment, clock = make(seconds_per_slate=30)
     keys = iter(queue(experiment, 100))
     with experiment._lock:
@@ -254,33 +444,3 @@ def test_starting_guess_until_enough_answers():
         answer(experiment, next(keys), 's1', T0 + 18 + 5 * i)
     with experiment._lock:
         assert experiment._seconds_per_slate() == 30
-
-
-def test_launch_caps_raters_at_once_with_autoscale():
-    api = FakeAPI()
-    experiment = api.launch_live_experiment(
-        'pairwise_image', name='n', question='q', rater_pool='b9orpkm', raters=2,
-        shift_minutes=5, autoscale=ml.Autoscale(max_raters=50, max_concurrent_raters=12))
-    assert api.created['job']['strategy'] == {'type': 'live', 'shift_minutes': 5,
-                                              'concurrent_raters': 12}
-    assert experiment._autoscale.max_raters == 50
-
-
-def test_launch_rejects_conflicting_settings():
-    api = FakeAPI()
-    autoscale = ml.Autoscale(max_raters=10, max_concurrent_raters=5)
-    common = dict(name='n', question='q', rater_pool='b', shift_minutes=5, autoscale=autoscale)
-    with pytest.raises(ValueError):
-        api.launch_live_experiment('pairwise_image', raters=2, concurrent_raters=5, **common)
-    with pytest.raises(ValueError):
-        api.launch_live_experiment('pairwise_image', raters=11, **common)
-    with pytest.raises(ValueError):
-        ml.Autoscale(max_raters=10, max_concurrent_raters=5, drain_minutes=0)
-
-
-def test_logs_each_check(caplog):
-    api, experiment, clock = make()
-    queue(experiment, 60)
-    with caplog.at_level(logging.INFO, logger='mabyduck_live'):
-        experiment._scale()
-    assert 'needs 3 raters' in caplog.text

@@ -1,0 +1,149 @@
+"""Client.request's retry rules, launching, and how slates name and upload their files."""
+
+import base64
+from pathlib import Path
+
+import pytest
+import requests
+
+import mabyduck_live as ml
+
+
+def response(status, content=b'', headers=None):
+    r = requests.Response()
+    r.status_code = status
+    r._content = content
+    r.headers.update(headers or {})
+    return r
+
+
+class Transport:
+    """Stands in for the HTTP connection: returns, or raises, each scripted reply in turn."""
+
+    def __init__(self):
+        self.replies = []
+        self.calls = []
+
+    def __call__(self, method, url, **kwargs):
+        self.calls.append(method)
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+@pytest.fixture
+def transport():
+    return Transport()
+
+
+@pytest.fixture
+def sleeps(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(ml.time, 'sleep', sleeps.append)
+    return sleeps
+
+
+@pytest.fixture
+def client(transport, monkeypatch):
+    client = ml.Client(api_key='k', project='p', base_url='http://test')
+    monkeypatch.setattr(client._http, 'request', transport)
+    return client
+
+
+def test_a_post_whose_connection_drops_is_sent_once(client, transport, sleeps):
+    # The API may have acted on it, so sending it again could, say, buy places twice.
+    transport.replies = [requests.ConnectionError('reset')] * 10
+    with pytest.raises(ml.Error) as raised:
+        client.request('POST', '/x/', body={})
+    assert raised.value.status is None
+    assert transport.calls == ['POST']
+
+
+def test_a_get_retries_a_server_error(client, transport, sleeps):
+    transport.replies = [response(502), response(200, b'{"a": 1}')]
+    assert client.request('GET', '/x/') == {'a': 1}
+    assert len(transport.calls) == 2
+
+
+def test_a_rate_limit_is_retried_even_for_a_post(client, transport, sleeps):
+    transport.replies = [response(429, headers={'Retry-After': '3'}), response(201)]
+    assert client.request('POST', '/x/', body={}) is None
+    assert len(transport.calls) == 2
+    assert 3 <= sleeps[0] < 4
+
+
+def test_a_success_that_is_not_json_is_retried(client, transport, sleeps):
+    # A proxy's maintenance page can come back with status 200.
+    transport.replies = [response(200, b'<html>Back soon</html>'), response(200, b'[1, 2]')]
+    assert client.request('GET', '/x/') == [1, 2]
+
+
+def test_a_launch_left_as_a_draft_raises(api, monkeypatch):
+    # Out of credits: the API creates the experiment, then leaves it a draft.
+    monkeypatch.setattr(ml.time, 'sleep', lambda seconds: None)
+    api.statuses = ['pending', 'draft']
+    with pytest.raises(ml.Error, match='did not launch'):
+        api.launch_live_experiment('pairwise_audio', name='n', question='q', rater_pool='p',
+                                   shift_minutes=10, raters=2)
+
+
+def test_a_launch_whose_response_was_lost_warns_it_may_exist(client, transport, sleeps):
+    # The API may have created the experiment, which then launches and bills without another
+    # request, so retrying the launch could pay for two.
+    transport.replies = [requests.ConnectionError('reset')]
+    with pytest.raises(ml.Error, match='may have been created'):
+        client.launch_live_experiment('pairwise_audio', name='n', question='q', rater_pool='p',
+                                      shift_minutes=10, raters=2)
+    assert transport.calls == ['POST']
+
+
+def test_launch_with_autoscale_opens_two_places_and_allows_the_budget_at_once(api):
+    with api.launch_live_experiment(
+            'pairwise_audio', name='n', question='q', rater_pool='p', shift_minutes=5,
+            autoscale=ml.Autoscale(max_raters=50)) as experiment:
+        assert experiment._autoscale.max_raters == 50
+    assert api.created['job']['num_sessions'] == 2
+    assert api.created['job']['strategy'] == {'type': 'live', 'shift_minutes': 5,
+                                              'concurrent_raters': 50}
+    # The API refuses an explicit null for several fields.
+    assert None not in api.created['job'].values()
+    assert None not in api.created['experiment'].values()
+    with api.launch_live_experiment(
+            'pairwise_audio', name='n', question='q', rater_pool='p', shift_minutes=5,
+            autoscale=ml.Autoscale(max_raters=500)):
+        pass
+    assert api.created['job']['strategy']['concurrent_raters'] == 100
+
+
+def test_launch_rejects_conflicting_settings(api):
+    autoscale = ml.Autoscale(max_raters=10)
+    common = dict(name='n', question='q', rater_pool='p', shift_minutes=5)
+    with pytest.raises(ValueError):
+        api.launch_live_experiment('pairwise_audio', concurrent_raters=5, autoscale=autoscale,
+                                   **common)
+    with pytest.raises(ValueError):
+        api.launch_live_experiment('pairwise_audio', raters=11, autoscale=autoscale, **common)
+    with pytest.raises(ValueError):
+        api.launch_live_experiment('pairwise_audio', **common)  # No raters, no autoscale.
+    with pytest.raises(ValueError):
+        ml.Autoscale(max_raters=10, drain_minutes=0)
+
+
+def test_paths_are_uploaded_and_urls_pass_through(tmp_path):
+    path = tmp_path / 'a.wav'
+    path.write_bytes(b'RIFF')
+    upload = {'data': base64.b64encode(b'RIFF').decode(), 'filename': 'a.wav'}
+    assert ml._upload(str(path)) == upload
+    assert ml._upload(path) == upload
+    assert ml._upload('https://h/x.wav') == 'https://h/x.wav'
+    with pytest.raises(FileNotFoundError):
+        ml._upload('C:\\x.wav')  # A drive letter is not a URL scheme.
+
+
+def test_stimuli_with_the_same_name_are_refused():
+    with pytest.raises(ValueError):
+        ml.Slate('model_a/utt1.wav', 'model_b/utt1.wav')
+    with pytest.raises(ValueError):
+        ml.Slate(Path('a/utt1.wav'), 'https://h/b/utt1.mp3?v=2')
+    ml.Slate('a/utt1.wav', 'https://h/utt2.wav')
