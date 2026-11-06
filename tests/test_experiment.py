@@ -95,19 +95,6 @@ def test_changing_config_or_meta_after_push_leaves_the_slate_as_pushed(api, expe
     assert slate['meta']['pair'] == {'id': 1}
 
 
-def test_cancelling_a_push_before_it_uploads_withdraws_the_slate(api, experiment, tmp_path):
-    path = tmp_path / 'a.wav'
-    path.write_bytes(b'x' * 6)
-    api.gate.clear()
-    # 4 uploads run at once, so the fifth waits for one of them to finish.
-    futures = [experiment.push(ml.Slate(path, 'https://h/b.wav')) for _ in range(5)]
-    assert futures[4].cancel()
-    assert experiment.pending == 4
-    api.gate.set()
-    for future in futures[:4]:
-        future.result(timeout=5)
-    assert len(api.queued) == 4
-    assert experiment._backlog == 0
 
 
 def test_meta_that_is_not_plain_json_raises_at_push(api, experiment):
@@ -140,33 +127,9 @@ def test_push_waits_while_too_many_bytes_wait_to_upload(api, experiment, monkeyp
     wait_for(lambda: len(api.queued) == 2)
 
 
-def test_a_push_from_a_done_callback_never_waits(api, experiment, monkeypatch, tmp_path):
-    # The callback runs in an upload thread, so waiting there for uploads could stall them all.
-    monkeypatch.setattr(ml, 'MAX_BACKLOG_BYTES', 4)
-    path = tmp_path / 'a.wav'
-    path.write_bytes(b'x' * 6)  # 8 bytes once base64-encoded.
-    slate = ml.Slate(path, 'https://h/b.wav')
-    go, pushed = threading.Event(), threading.Event()
-    request = api.request
-
-    def hold_the_first(method, path, *, body=None, **kwargs):
-        if body is not None and body['slates'][0]['meta'].get('n') == 'first':
-            assert go.wait(5)
-            return None
-        return request(method, path, body=body, **kwargs)
-
-    monkeypatch.setattr(api, 'request', hold_the_first)
-    api.gate.clear()
-    first = experiment.push(ml.Slate('https://h/a.wav', 'https://h/b.wav', meta={'n': 'first'}))
-    first.add_done_callback(lambda future: (experiment.push(slate), pushed.set()))
-    experiment.push(slate)  # Holds the bytes waiting to upload over the limit.
-    go.set()
-    assert pushed.wait(5)
-    api.gate.set()
-    wait_for(lambda: len(api.queued) == 2)
 
 
-def test_interrupting_close_withdraws_slates_not_yet_uploading(api, experiment):
+def test_interrupting_close_cancels_slates_not_yet_uploading(api, experiment):
     api.gate.clear()
     futures = [experiment.push(urls(n)) for n in range(6)]
     wait_for(lambda: api.in_flight == 4)
@@ -182,7 +145,6 @@ def test_interrupting_close_withdraws_slates_not_yet_uploading(api, experiment):
         experiment.close()
     del experiment._uploads.shutdown
     assert sum(future.cancelled() for future in futures) == 2
-    assert experiment.pending == 4
 
 
 def test_poll_returns_each_answer_once_then_the_feed_error(api, experiment, monkeypatch):
@@ -232,9 +194,8 @@ def test_poll_raises_once_the_experiment_is_aborted(api, monkeypatch):
     monkeypatch.setattr(ml, 'FEED_INTERVAL', 0)
     monkeypatch.setattr(ml, 'STATUS_INTERVAL', 0)
     api.status = 'aborted'
-    api.session_minutes = 0
     api.feed = [{'results': [{'meta': {'extra': {'n': 0}}}], 'cursor': 'c1'}]
-    with ml.LiveExperiment(api, 'x1', 'j1') as experiment:
+    with ml.LiveExperiment(api, 'x1', 'j1', session_minutes=0) as experiment:
         wait_for(lambda: experiment._error is not None)
         assert len(experiment.poll()) == 1
         with pytest.raises(ml.Error, match='aborted'):
@@ -244,7 +205,7 @@ def test_poll_raises_once_the_experiment_is_aborted(api, monkeypatch):
 def test_poll_raises_once_the_experiment_is_in_error(api, monkeypatch):
     monkeypatch.setattr(ml, 'STATUS_INTERVAL', 0)
     api.status = 'error'
-    with ml.LiveExperiment(api, 'x1', 'j1') as experiment:
+    with ml.LiveExperiment(api, 'x1', 'j1', session_minutes=5) as experiment:
         wait_for(lambda: experiment._error is not None)
         with pytest.raises(ml.Error, match='status is error'):
             experiment.poll()

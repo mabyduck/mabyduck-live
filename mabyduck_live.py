@@ -109,13 +109,8 @@ STALL_SECONDS = 180.0
 # The client holds off adding sessions when slates have waited this many seconds without a first
 # answer, for example while Mabyduck waits for approval to recruit.
 NO_ANSWER_SECONDS = 600.0
-# PUSH_RATE_WEIGHT is experimental and off by default. With a positive weight, the client adds
-# this term to the target number of raters:
-#     PUSH_RATE_WEIGHT x queue arrivals/s over the last PUSH_WINDOW s x seconds per slate
-PUSH_RATE_WEIGHT = 0.0
-PUSH_WINDOW = 300.0
-# The client's limit on untaken sessions, or None for no limit.
-MAX_UNTAKEN: int | None = 10
+# The client's limit on untaken sessions.
+MAX_UNTAKEN = 10
 # Set when the main thread finishes, so the client stops adding sessions even without close().
 _EXITING = threading.Event()
 threading._register_atexit(_EXITING.set)
@@ -480,12 +475,9 @@ class LiveExperiment:
     """
 
     def __init__(self, client: Client, experiment_id: str, job_id: str, *,
-                 since: str | None = None, autoscale: Autoscale | None = None,
-                 session_minutes: float | None = None):
+                 session_minutes: float, since: str | None = None,
+                 autoscale: Autoscale | None = None):
         """`Client.launch_live_experiment` and `Client.live_experiment` create this object."""
-        if autoscale is not None and autoscale.seconds_per_slate is None:
-            raise ValueError('Set autoscale.seconds_per_slate; launch_live_experiment fills it '
-                             'in from the experiment type.')
         self.client = client
         self.id = experiment_id
         self.job_id = job_id
@@ -496,8 +488,8 @@ class LiveExperiment:
         self._lock = threading.Lock()
         self._uploaded = threading.Condition(self._lock)  # Notified as each upload ends.
         self._closed = threading.Event()
-        # Keys of pushed slates. The client removes a slate's key after a failed upload or
-        # cancelled future, or once poll() returns its answer.
+        # Keys of pushed slates. The client removes a slate's key after a failed upload, or once
+        # poll() returns its answer.
         self._pending: set[str] = set()
         self._answered: set[str] = set()  # Slates with an answer from the feed.
         self._unpolled: set[str] = set()  # Answered slates, until poll() returns their answers.
@@ -506,18 +498,13 @@ class LiveExperiment:
         self._fetched = since
         self._error: Error | None = None
         self._buying = threading.Lock()  # Held during a purchase, so close() can wait for it.
-        self._local = threading.local()  # Marks the upload threads, which run done-callbacks.
-        self._uploads = ThreadPoolExecutor(PUSH_WORKERS, thread_name_prefix='mabyduck-push',
-                                           initializer=setattr,
-                                           initargs=(self._local, 'uploader', True))
+        self._uploads = ThreadPoolExecutor(PUSH_WORKERS, thread_name_prefix='mabyduck-push')
 
         # Autoscaling state.
         self._clock = time.time
         self._autoscale = autoscale
-        self._session_seconds = (session_minutes or 0) * 60
+        self._session_seconds = session_minutes * 60
         self._queued: set[str] = set()  # Pushed slates in the server's queue, still unanswered.
-        self._launched = self._clock()
-        self._queue_times: deque[float] = deque()  # Arrival times of recent slates in the queue.
         self._sessions: dict[str, _Session] = {}  # Sessions in the feed, by session id.
         self._session_times: list[float] = []  # Addition time of each session, oldest first.
         self._last_add: float | None = self._clock()  # Time of the latest request for sessions.
@@ -611,11 +598,9 @@ class LiveExperiment:
             item['config'] = copied['config']
         files = [*item['stimuli'], item.get('reference')]
         size = sum(len(file['data']) for file in files if isinstance(file, dict))
-        # The client skips the wait below when a done-callback on an upload thread calls push().
-        uploader = getattr(self._local, 'uploader', False)
         with self._uploaded:
             # With an empty backlog, the client queues any slate at once, however large.
-            self._uploaded.wait_for(lambda: uploader or self._closed.is_set() or not self._backlog
+            self._uploaded.wait_for(lambda: self._closed.is_set() or not self._backlog
                                     or self._backlog + size <= MAX_BACKLOG_BYTES)
             if self._closed.is_set():
                 raise RuntimeError('The experiment is closed.')
@@ -625,19 +610,6 @@ class LiveExperiment:
             # before they handle a slate.
             self._pending.add(key)
             self._backlog += size
-
-        def withdraw(future: Future) -> None:
-            # This callback removes the slate from the counts if its future gets cancelled before
-            # the upload starts, since the pool then skips `_send`.
-            if future.cancelled():
-                with self._uploaded:
-                    self._pending.discard(key)
-                    self._backlog -= size
-                    self._uploaded.notify_all()
-
-        # add_done_callback runs the callback at once on a finished future, so the client adds
-        # it outside the lock.
-        future.add_done_callback(withdraw)
         return future
 
     def poll(self) -> list[dict]:
@@ -679,9 +651,7 @@ class LiveExperiment:
             # lock.
             with self._buying:
                 pass
-            # From a done-callback on an upload thread, close() shuts the pool down without
-            # waiting, since shutdown(wait=True) waits for the calling thread as well.
-            self._uploads.shutdown(wait=not getattr(self._local, 'uploader', False))
+            self._uploads.shutdown()
         except BaseException:  # On Ctrl-C, for example, the client cancels the queued uploads.
             self._uploads.shutdown(wait=False, cancel_futures=True)
             raise
@@ -711,7 +681,6 @@ class LiveExperiment:
         else:
             failure = None
             with self._lock:
-                self._queue_times.append(self._clock())
                 if key in self._pending and key not in self._answered:
                     self._queued.add(key)
                     self._update_queue_low(self._clock())
@@ -738,8 +707,7 @@ class LiveExperiment:
                         return
                     if job['status'] == 'aborted':
                         # Raters mid-session keep rating queued slates until their sessions end.
-                        session_seconds = job['config']['strategy']['shift_minutes'] * 60
-                        drain_until = started + session_seconds * MAX_SESSION_FACTOR
+                        drain_until = started + self._session_seconds * MAX_SESSION_FACTOR
                 # The server holds this request for up to 20 s when nothing is new.
                 data = self.client.request('GET', self._path + '/live-slates/',
                                            params={'since': self._fetched}, timeout=90)
@@ -926,7 +894,6 @@ class LiveExperiment:
 
         with self._lock:
             now = self._clock()
-            self._session_seconds = job['config']['strategy']['shift_minutes'] * 60
             self._note_sessions(num_sessions, now)
             lead = self._lead_seconds()
             seconds = self._seconds_per_slate()
@@ -944,12 +911,8 @@ class LiveExperiment:
             # Untaken sessions: unfinished sessions with no answer in the feed yet.
             untaken = max(0, num_sessions - len(finished) - len(left))
             held = self._hold(job['status'], now, waiting, running, seconds)
-            while self._queue_times and self._queue_times[0] < now - PUSH_WINDOW:
-                self._queue_times.popleft()
-            push_rate = len(self._queue_times) / max(1.0, min(PUSH_WINDOW, now - self._launched))
 
-        needed = math.ceil(PUSH_RATE_WEIGHT * push_rate * seconds
-                           + waiting * seconds / (settings.drain_minutes * 60))
+        needed = math.ceil(waiting * seconds / (settings.drain_minutes * 60))
         needed = min(needed, MAX_CONCURRENT_RATERS)
         # The client counts each unfinished session as a rater mid-session or a future rater,
         # except for sessions about to end.
@@ -959,9 +922,8 @@ class LiveExperiment:
         if self._stopped is not None or held:
             add = 0
         else:
-            add = max(0, min(needed - covered, MAX_ADD, settings.max_sessions - num_sessions))
-            if MAX_UNTAKEN is not None:
-                add = min(add, max(0, MAX_UNTAKEN - untaken))
+            add = max(0, min(needed - covered, MAX_ADD, settings.max_sessions - num_sessions,
+                             MAX_UNTAKEN - untaken))
         if held and held != self._held:
             logger.warning('Autoscaling paused: %s.', held)
         self._held = held
@@ -978,7 +940,7 @@ class LiveExperiment:
                               'needed': needed, 'covered': covered, 'sessions': num_sessions,
                               'added': added,
                               'lead_seconds': lead, 'held': held, 'stopped': self._stopped,
-                              'push_rate': push_rate, 'untaken': untaken}
+                              'untaken': untaken}
 
     def _stop(self, reason: str, now: float) -> None:
         """Stops adding sessions for good and records the first reason in `staffing` and the

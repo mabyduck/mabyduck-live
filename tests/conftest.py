@@ -14,7 +14,7 @@ def api():
 @pytest.fixture
 def experiment(api):
     """An experiment without autoscaling, closed at the end of the test."""
-    experiment = ml.LiveExperiment(api, 'x1', 'j1')
+    experiment = ml.LiveExperiment(api, 'x1', 'j1', session_minutes=5)
     yield experiment
     api.gate.set()
     experiment.close()
@@ -39,7 +39,6 @@ def make(api):
             experiment._last_queue_low = T0
             experiment._last_add = T0
             experiment._last_feed_response = T0
-            experiment._launched = T0
         return api, experiment, clock
 
     yield make

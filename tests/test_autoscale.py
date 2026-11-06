@@ -178,7 +178,7 @@ def test_a_refused_purchase_stops_buying(make):
 
 def test_no_limit_on_raters_at_once_below_max_sessions(make, monkeypatch):
     # 1000 slates × 12 s ÷ 5 min = 40 raters, whose sessions the client buys at most 10 a check.
-    monkeypatch.setattr(ml, 'MAX_UNTAKEN', None)
+    monkeypatch.setattr(ml, 'MAX_UNTAKEN', 1000)
     api, experiment, clock = make(max_sessions=60)
     queue(experiment, 1000)
     experiment._scale()
@@ -186,23 +186,6 @@ def test_no_limit_on_raters_at_once_below_max_sessions(make, monkeypatch):
     assert api.added == [10]
 
 
-def test_push_rate_term_staffs_steady_pushing(make, monkeypatch):
-    monkeypatch.setattr(ml, 'PUSH_RATE_WEIGHT', 1.0)
-    monkeypatch.setattr(ml, 'MAX_UNTAKEN', None)
-    api, experiment, clock = make()
-    for future in [experiment.push(ml.Slate('https://h/a.wav', 'https://h/b.wav'))
-                   for _ in range(50)]:
-        future.result(timeout=5)
-    advance(experiment, clock, T0 + 60)
-    experiment._scale()
-    # 50 slates in the first 60 s × 12 s = 10 raters, plus 50 waiting × 12 s ÷ 5 min = 2.
-    assert experiment.staffing['needed'] == 12
-    assert api.added == [10]
-    advance(experiment, clock, T0 + ml.PUSH_WINDOW + 61)
-    experiment._scale()
-    # Those pushes have left the window, so only the waiting slates count.
-    assert experiment.staffing['push_rate'] == 0
-    assert experiment.staffing['needed'] == 2
 
 
 def test_at_most_10_untaken_sessions_by_default(make):
