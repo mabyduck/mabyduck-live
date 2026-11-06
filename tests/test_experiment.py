@@ -227,12 +227,12 @@ def test_a_slate_stays_pending_until_poll_returns_its_answer(api, experiment, mo
 
 
 def test_poll_raises_once_the_experiment_is_aborted(api, monkeypatch):
-    # Raters on shift keep rating after an abort, so the feed is read until their shifts have
+    # Raters mid-session keep rating after an abort, so the feed is read until their sessions have
     # ended, here at once.
     monkeypatch.setattr(ml, 'FEED_INTERVAL', 0)
     monkeypatch.setattr(ml, 'STATUS_INTERVAL', 0)
     api.status = 'aborted'
-    api.shift_minutes = 0
+    api.session_minutes = 0
     api.feed = [{'results': [{'meta': {'extra': {'n': 0}}}], 'cursor': 'c1'}]
     with ml.LiveExperiment(api, 'x1', 'j1') as experiment:
         wait_for(lambda: experiment._error is not None)
@@ -270,7 +270,7 @@ def test_a_bad_answer_time_keeps_the_feed_and_other_failures_raise_error(make, m
 
 def test_close_stops_the_threads_and_refuses_pushes(api):
     autoscale = ml.Autoscale(max_sessions=10, seconds_per_slate=12)  # Launching would set it.
-    experiment = ml.LiveExperiment(api, 'x1', 'j1', autoscale=autoscale, shift_minutes=5)
+    experiment = ml.LiveExperiment(api, 'x1', 'j1', autoscale=autoscale, session_minutes=5)
     experiment.push(urls()).result(timeout=5)
     experiment.close()
     experiment._scaler.join(5)

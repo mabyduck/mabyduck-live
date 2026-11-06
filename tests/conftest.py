@@ -25,13 +25,13 @@ def make(api):
     """Makes autoscaled experiments run by a fake clock, launched at T0, and closes them."""
     made = []
 
-    def make(sessions=2, shift_minutes=5, **settings):
+    def make(sessions=2, session_minutes=5, **settings):
         api.num_sessions = sessions
-        api.shift_minutes = shift_minutes
+        api.session_minutes = session_minutes
         # Built directly, so the experiment type's default never applies; 12 s is pairwise_image's.
         autoscale = ml.Autoscale(**{'max_sessions': 100, 'seconds_per_slate': 12, **settings})
         experiment = ml.LiveExperiment(api, 'x1', 'j1', autoscale=autoscale,
-                                       shift_minutes=shift_minutes)
+                                       session_minutes=session_minutes)
         made.append(experiment)
         clock = Clock()
         with experiment._lock:

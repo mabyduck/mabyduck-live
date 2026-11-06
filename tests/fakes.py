@@ -21,7 +21,7 @@ class FakeAPI(ml.Client):
     def __init__(self):
         super().__init__(api_key='key', project='p1')
         self.num_sessions = 2
-        self.shift_minutes = 5
+        self.session_minutes = 5
         self.status = 'active'
         self.statuses: list[str] = []  # Served by the job endpoint, one a request, before status.
         self.finished: list[str] = []
@@ -72,7 +72,8 @@ class FakeAPI(ml.Client):
         if path == '/experiments/x1/jobs/j1/':
             status = self.statuses.pop(0) if self.statuses else self.status
             return {'status': status, 'num_sessions': self.num_sessions,
-                    'config': {'strategy': {'type': 'live', 'shift_minutes': self.shift_minutes}}}
+                    'config': {'strategy': {'type': 'live',
+                                            'shift_minutes': self.session_minutes}}}
         if path == '/experiments/x1/sessions/':
             # Another job's finished session, which must not count as one of this job's sessions.
             return [{'id': s, 'job_id': 'j1'} for s in self.finished] + [

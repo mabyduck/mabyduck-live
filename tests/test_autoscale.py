@@ -236,24 +236,24 @@ def test_stops_at_max_sessions(make):
     assert 'max_sessions' in experiment.staffing['stopped']
 
 
-def test_replaces_raters_whose_shift_is_about_to_end(make):
+def test_replaces_raters_whose_session_is_about_to_end(make):
     api, experiment, clock = make()
     keys = queue(experiment, 53)
     answer(experiment, keys[0], 's1', T0, received_at=T0)
     answer(experiment, keys[1], 's1', T0 + 200, received_at=T0 + 200)
-    # s1's 5-minute shift, counted from a minute before its first answer, ends in 30 s.
+    # s1's 5-minute session, counted from a minute before its first answer, ends in 30 s.
     advance(experiment, clock, T0 + 210)
     experiment._scale()
     # s1 may hold 2 of the 51 queued slates, which leaves 49 waiting: 49 × 12 s ÷ 5 min = 2
-    # raters. s1's shift is about to end, so the untaken launch session is the only one counted.
+    # raters. s1's session is about to end, so the untaken launch session is the only one counted.
     assert experiment.staffing['waiting'] == 49
     assert experiment.staffing['covered'] == 1
     assert api.added == [1]
 
 
-def test_a_shift_is_taken_to_start_before_its_first_answer(make):
-    # The shift clock starts when the session is created, up to a minute before the first
-    # answer. 150 s after that answer, s1's 5-minute shift may have only 90 s left: too little
+def test_a_session_is_taken_to_start_before_its_first_answer(make):
+    # The session clock starts when the session is created, up to a minute before the first
+    # answer. 150 s after that answer, s1's 5-minute session may have only 90 s left: too little
     # for a new rater to arrive, so s1 is replaced now.
     api, experiment, clock = make()
     keys = queue(experiment, 53)
@@ -267,10 +267,10 @@ def test_a_shift_is_taken_to_start_before_its_first_answer(make):
 
 def test_replaces_raters_as_early_as_new_ones_took_to_arrive(make):
     # Three sessions from launch at T0, whose raters started 4 minutes later and rate a slate every
-    # 12 s. At T0 + 640 s their 10-minute shifts have 200 s left: longer than the 2-minute
+    # 12 s. At T0 + 640 s their 10-minute sessions have 200 s left: longer than the 2-minute
     # default lead, but shorter than the 4 minutes replacements took, so all three are replaced
     # now.
-    api, experiment, clock = make(sessions=3, shift_minutes=10)
+    api, experiment, clock = make(sessions=3, session_minutes=10)
     experiment._scale()
     keys = iter(queue(experiment, 159))
     for t in range(300, 625, 12):  # 28 slates each, the last at T0 + 624.
@@ -288,7 +288,7 @@ def test_replaces_raters_as_early_as_new_ones_took_to_arrive(make):
 def test_replaces_raters_as_early_as_bought_sessions_took_to_fill(make):
     # The launch sessions fill at once; sessions bought at t1 fill 200 s later, so 3 of the 5
     # waits are 200 s.
-    api, experiment, clock = make(shift_minutes=10)
+    api, experiment, clock = make(session_minutes=10)
     keys = iter(queue(experiment, 1000))
     for session in ['s1', 's2']:
         answer(experiment, next(keys), session, T0 + 60, received_at=T0 + 60)
@@ -303,10 +303,10 @@ def test_replaces_raters_as_early_as_bought_sessions_took_to_fill(make):
     assert experiment.staffing['lead_seconds'] == 200
 
 
-def test_lead_is_at_most_half_a_shift(make):
-    # Raters who took 8 minutes to arrive on 10-minute shifts: replacing them 8 minutes early
+def test_lead_is_at_most_half_a_session(make):
+    # With 10-minute sessions, raters took 8 minutes to arrive. Replacing them 8 minutes early
     # would count nearly every rater as leaving, so the lead stops at 5 minutes.
-    api, experiment, clock = make(sessions=3, shift_minutes=10)
+    api, experiment, clock = make(sessions=3, session_minutes=10)
     experiment._scale()
     keys = queue(experiment, 3)
     for i, session in enumerate(['s1', 's2', 's3']):
@@ -319,7 +319,7 @@ def test_stops_hiring_while_answers_have_stopped(make):
     api, experiment, clock = make(sessions=1)
     keys = queue(experiment, 31)
     answer(experiment, keys[0], 's1', T0, received_at=T0)
-    advance(experiment, clock, T0 + 200)  # s1 is on shift, but nothing rated for 3 minutes.
+    advance(experiment, clock, T0 + 200)  # s1 is mid-session, but nothing rated for 3 minutes.
     experiment._scale()
     assert experiment.staffing['needed'] > experiment.staffing['covered']
     assert api.added == []
@@ -329,7 +329,7 @@ def test_stops_hiring_while_answers_have_stopped(make):
 def test_slates_pushed_after_an_idle_spell_are_not_a_stall(make):
     # Two raters empty the queue, then wait 4 minutes for the next batch: the silence before it
     # arrived is not a stall.
-    api, experiment, clock = make(shift_minutes=10)
+    api, experiment, clock = make(session_minutes=10)
     keys = queue(experiment, 10)
     for i, key in enumerate(keys):
         answer(experiment, key, f's{i % 2}', T0 + 10 * (i + 1))
@@ -339,13 +339,13 @@ def test_slates_pushed_after_an_idle_spell_are_not_a_stall(make):
     experiment._scale()
     # The 4 gaps of 20 s measured before the queue ran short, averaged with the 12 s default
     # counted as 5, give (5 × 12 + 4 × 20) ÷ 9 = 15.6 s a slate. 200 × 15.6 s ÷ 5 min = 10.4, so
-    # 11 raters, less the 2 on shift.
+    # 11 raters, less the 2 mid-session.
     assert experiment.staffing['seconds_per_slate'] == pytest.approx(140 / 9)
     assert api.added == [9]
 
 
-def test_hires_again_once_shifts_end_during_a_stall(make):
-    # The last rater's shift is over, so silence means nobody is there, not that raters are
+def test_hires_again_once_sessions_end_during_a_stall(make):
+    # The last rater's session is over, so silence means nobody is there, not that raters are
     # stuck: keep recruiting.
     api, experiment, clock = make(sessions=1)
     keys = queue(experiment, 31)
@@ -357,8 +357,9 @@ def test_hires_again_once_shifts_end_during_a_stall(make):
 
 
 def test_holds_while_the_answer_feed_is_silent(make):
-    # As above, but the feed has not responded since T0: the shifts that ended may have been
-    # rated through, so new sessions would be bought blind. The feed's next response lifts the hold.
+    # As above, but the feed has not responded since T0: the sessions that ended may have been
+    # rated through, so new sessions would be bought blind. The feed's next response lifts the
+    # hold.
     api, experiment, clock = make(sessions=1)
     keys = queue(experiment, 31)
     answer(experiment, keys[0], 's1', T0, received_at=T0)
