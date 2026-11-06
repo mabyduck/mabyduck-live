@@ -1,73 +1,11 @@
-"""A small client for Mabyduck live experiments.
+"""A client for Mabyduck live experiments.
 
-You launch a live experiment, push slates as you produce them, and collect the answers with
-`poll()`. When you call `push()`, the client reads the slate's files into memory and hands the
-slate to a few background threads, which upload slates in no particular order. `push()` usually
-returns at once. It first adds the size of this slate's files to the size of the upload backlog
-from earlier slates. While the total is over about 200 MB, `push()` waits for earlier uploads to
-finish. Meanwhile another thread reads the answer feed and holds the answers in memory until you
-take them.
+With `autoscale`, the client adds paid places for raters as unrated slates pile up.
+Start from example.py, a working script.
 
-    import time
-    from pathlib import Path
-
-    import mabyduck_live as mabyduck
-
-    mbd = mabyduck.Client()  # Reads MABYDUCK_API_KEY and MABYDUCK_PROJECT.
-    with mbd.launch_live_experiment(
-        'pairwise_audio',
-        name='My live experiment',
-        question='Which audio clip do you prefer?',
-        rater_pool=POOL_ID,  # The id of a rater pool in your project.
-        raters=8,
-        shift_minutes=10,
-        concurrent_raters=4,  # With 4 raters at a time, 8 shifts of 10 minutes take 20 minutes.
-        config={'pairwiseAudio': {'showReference': True}},
-    ) as experiment:
-        slate = mabyduck.Slate(Path('model_a.wav'), Path('model_b.wav'),
-                               reference=Path('reference.wav'), meta={'pair': 7})
-        upload = experiment.push(slate)  # Returns at once, with a future for the upload.
-        upload.result()  # Optional: waits for the upload, and raises if it failed.
-        deadline = time.monotonic() + 3600  # Unrated slates stay pending, so stop after an hour.
-        while experiment.pending and time.monotonic() < deadline:
-            for answer in experiment.poll():
-                print(answer['meta']['extra']['pair'], answer['ratings'])
-            time.sleep(5)
-
-To have the client recruit raters as slates pile up, pass `autoscale` with a cap on paid
-places:
-
-    experiment = mbd.launch_live_experiment(
-        'pairwise_audio', name='My live experiment', question='Which audio clip do you prefer?',
-        rater_pool=POOL_ID, shift_minutes=10, config={'pairwiseAudio': {'showReference': True}},
-        autoscale=mabyduck.Autoscale(max_raters=200),
-    )
-
-For each stimulus or reference, pass an https:// or s3:// URL or a file path (a `str` or
-`Path`). For a path, the client uploads the file to the API, which accepts images, audio and
-video of up to 20 MB per file. `poll()` returns rated slates in the format of the API's slates
-endpoints. In each rated slate, Mabyduck lists a rating for every stimulus and sets each
-rating's `condition` to the stimulus's file name minus its extension. Your pushed meta comes
-back under `meta['extra']`. Since Mabyduck labels the ratings by file name, give the stimuli on
-a slate different names, for example `model_a.wav` for the output of model A.
-
-Raters take the newest waiting slate first, so your latest slates get rated soonest. If you
-push faster than the raters rate, older slates pile up behind the newer ones. When the last
-shift ends, the rest of the queue goes unrated.
-
-To end an experiment:
-
-1. Stop pushing, and keep calling `poll()` to collect the remaining answers.
-2. Call `close()`, or leave the `with` block, to stop the background threads.
-
-After this, Mabyduck goes on recruiting raters for the untaken places, which you have already
-paid for. To prevent that, abort the experiment in the app at `experiment.url`. Mabyduck then
-stops recruiting and refunds the untaken places. If you abort before calling `close()`, the
-client stops autoscaling at its next check, within a minute. The raters on shift keep rating
-queued slates until their shifts end. While they rate, `poll()` returns their answers. The
-client stops reading the feed about 1.5 shift lengths after it finds the abort. `poll()` then
-returns the remaining answers and raises `Error` on the next call. After `close()`, you can read
-any later answers with `Client.live_experiment(experiment.id, since=experiment.cursor)`.
+When you are done, abort the experiment in the app at `experiment.url`. Mabyduck then refunds
+the untaken places. Until then, it keeps filling them with raters, even when no slates are left
+to rate.
 """
 
 from __future__ import annotations
@@ -98,48 +36,41 @@ __all__ = ['Autoscale', 'Client', 'Error', 'LiveExperiment', 'Slate']
 
 logger = logging.getLogger(__name__)
 
-# The client reads a string stimulus as a URL when its scheme is one of these. It treats any
-# other string as a file path and uploads the file.
+# The client treats a string stimulus with one of these schemes as a URL, and any other string
+# as a file path.
 URL_SCHEMES = ('https', 'http', 's3')
 # The client stores an id under this key in each pushed slate's meta, to match answers to slates.
 META_KEY = '_mabyduck'
-# The client retries these server errors, since the same request may succeed when sent again.
+# The client retries these server errors.
 RETRY_STATUSES = {500, 502, 503, 504}
-# The client waits out this many rate-limited responses in a row, then gives up on the request.
+# The client retries a rate-limited request up to this many times in a row, then gives up.
 MAX_RATE_LIMITED = 30
-# The client waits up to this many seconds for a new experiment to launch. A launch usually
-# takes a few seconds.
+# The client's launch timeout for a new experiment, in seconds.
 LAUNCH_WAIT = 120.0
-# The client runs this many upload threads, so at most this many slates upload at once.
+# The client runs this many upload threads.
 PUSH_WORKERS = 4
-# To keep memory bounded, push() waits while the base64-encoded files (4/3 of the files' size)
-# of the upload backlog and the new slate come to more than this many bytes.
+# push() waits until the upload backlog plus the new slate fits in this many bytes of
+# base64-encoded files.
 MAX_BACKLOG_BYTES = 256 * 2**20
-# Minimum seconds between feed requests, so the feed thread makes at most 30 of the API's 100
-# requests a minute.
+# Minimum seconds between feed requests. The feed thread sends up to 31 requests a minute,
+# including its status check, within the API's limit of 100.
 FEED_INTERVAL = 2.0
-# Seconds between the feed thread's checks of the experiment's status. When the feed thread finds
-# the experiment in error, poll() raises. When it finds the experiment aborted, poll() raises
-# once the experiment's raters finish their shifts.
+# Seconds between the feed thread's checks of the experiment's status.
 STATUS_INTERVAL = 60.0
-# When a rater spends a long time on slates, their shift can run over by up to half its length,
-# so the client allows a shift to last up to this multiple of its length.
+# The client waits this many shift lengths for a shift to end, since shifts can run over by up
+# to half.
 MAX_SHIFT_FACTOR = 1.5
 
 # Autoscaling settings, described under `Autoscale`.
-# Seconds between staffing checks. The client sends two requests per check, or four when it adds
-# places.
+# Seconds between staffing checks.
 SCALE_INTERVAL = 60.0
-# At launch, the client opens this many places for an autoscaled experiment, so Mabyduck starts
-# recruiting before the first check.
+# The client opens this many places at an autoscaled launch, so Mabyduck recruits at once.
 LAUNCH_PLACES = 2
-# For an autoscaled experiment, the client lets at most this many raters work at once, within
-# the API's limit.
+# The client's limit on concurrent raters for an autoscaled experiment.
 MAX_CONCURRENT_RATERS = 100
-# The client adds at most this many places per check, to limit the cost of a bad estimate.
+# The client's limit on new places per check.
 MAX_ADD = 10
-# The client counts each active rater as holding this many slates, since the rating page claims
-# a rater's next slate while they work on the current one.
+# The client counts each active rater as holding this many slates: the current one and the next.
 SLATES_PER_RATER = 2
 # Mean seconds per slate in past Mabyduck sessions, by experiment type.
 SECONDS_PER_SLATE = {
@@ -151,50 +82,41 @@ SECONDS_PER_SLATE = {
 }
 # The client assumes this many seconds per slate for other experiment types.
 DEFAULT_SECONDS_PER_SLATE = 20.0
-# The client estimates rater-time per slate as the mean of the last GAP_SAMPLE measured times,
-# with `Autoscale.seconds_per_slate` counted as PRIOR_WEIGHT extra measurements.
+# The client averages the last GAP_SAMPLE measured times per slate, counting
+# `Autoscale.seconds_per_slate` as PRIOR_WEIGHT extra measurements.
 GAP_SAMPLE = 200
 PRIOR_WEIGHT = 5
-# The client counts a rater as holding slates for this many seconds after their latest answer,
-# or for three slates' time if that is longer.
+# The client counts a rater as active for this many seconds after their latest answer, or for
+# three slates' time if that is longer.
 ACTIVE_SECONDS = 120.0
-# An answer can arrive in the feed up to this many seconds after the rater gives it. The client
-# counts the gap between a rater's consecutive answers as rating time only if slates were waiting
-# throughout, from this many seconds before the earlier answer arrived until the later one did.
+# The client assumes each answer arrives in the feed at most this many seconds after the rater
+# gives it.
 FEED_DELAY = 10.0
-# The client replaces a rater ahead of time when their shift is due to end before a replacement
-# can arrive. To estimate the arrival time, it takes the median of the last FILL_SAMPLE measured
-# waits between adding a place and its rater starting, once it has MIN_FILLS of them. It clamps
-# the estimate between LEAD_SECONDS and half a shift, so only raters in the second half of
-# their shift can count as leaving.
+# To estimate the wait for a replacement rater, the client:
+#   1. takes the median of the last FILL_SAMPLE measured waits, once it has MIN_FILLS of them
+#   2. clamps the estimate between LEAD_SECONDS and half a shift
 LEAD_SECONDS = 120.0
 FILL_SAMPLE = 20
 MIN_FILLS = 3
-# Mabyduck starts a shift's clock when it creates the session, before the rater reads the
-# instructions and rates a first slate. The API reports that start time only after the shift
-# finishes, so for a running shift the client assumes a start this many seconds before its
-# first answer.
+# The API reports a shift's start only after the shift ends, so the client assumes a start this
+# many seconds before the shift's first answer.
 SHIFT_START_SECONDS = 60.0
-# If raters are on shift and slates are waiting, but no answer arrives for this many seconds
-# (or three slates' time, if longer), the client assumes something is broken and holds off
-# adding raters. It also holds off while the answer feed goes this long without a response.
+# The client holds off adding places when:
+#   1. raters on shift leave waiting slates unanswered for this many seconds, or three slates'
+#      time if longer
+#   2. the feed gives no response for this many seconds
 STALL_SECONDS = 180.0
-# The client holds off adding places when slates have waited this many seconds and no answer has
-# arrived yet. At that point Mabyduck may still be waiting for approval to recruit, or the pool
-# may lack qualifying raters. If the client adds places during that wait, they open later, all
-# at once.
+# The client holds off adding places when slates have waited this many seconds without a first
+# answer, for example while Mabyduck waits for approval to recruit.
 NO_ANSWER_SECONDS = 600.0
-# PUSH_RATE_WEIGHT is experimental and off by default. With a positive weight, the client adds a
-# push-rate term to its target number of raters, so it recruits for a steady stream of pushes
-# before a backlog builds up:
-#     PUSH_RATE_WEIGHT x slates queued per second over the last PUSH_WINDOW s x seconds per slate
+# PUSH_RATE_WEIGHT is experimental and off by default. With a positive weight, the client adds
+# this term to the target number of raters:
+#     PUSH_RATE_WEIGHT x queue arrivals/s over the last PUSH_WINDOW s x seconds per slate
 PUSH_RATE_WEIGHT = 0.0
 PUSH_WINDOW = 300.0
-# The client keeps at most this many untaken places, or sets no limit with None. Extra open
-# places barely speed up recruiting. In a recruiting lull, they only fill late.
+# The client's limit on untaken places, or None for no limit.
 MAX_UNTAKEN: int | None = 10
-# The client sets this when the main thread finishes, before Python waits for queued uploads. If
-# the program ends without calling close(), the client stops adding places at that moment.
+# Set when the main thread finishes, so the client stops adding places even without close().
 _EXITING = threading.Event()
 threading._register_atexit(_EXITING.set)
 
@@ -203,8 +125,9 @@ class Error(Exception):
     """Raised when an API request fails, a launch does not go through or the answer feed stops.
 
     Attributes:
-        status: The HTTP status of a failed request, or None for other failures, such as a
-            dropped connection, a failed launch or an experiment without a live job.
+        status: The HTTP status of a failed request. The client leaves it None when, for
+            example, a connection drops, the experiment lacks a live job, or a launch ends as a
+            draft or stays pending for 2 minutes.
     """
 
     def __init__(self, message: str, status: int | None = None):
@@ -213,27 +136,22 @@ class Error(Exception):
 
 
 class Slate:
-    """A set of stimuli for raters to rate together, with an optional reference, config and
-    metadata.
+    """A set of stimuli for rating together, with an optional reference, config and metadata.
 
     Args:
-        *stimuli: Each is a file path (a `str` or `Path`) or an https:// or s3:// URL. Raters
-            get them in this order. For each path, the client uploads the file to the API,
-            which accepts images, audio and video of up to 20 MB per file. Mabyduck labels each
-            stimulus's ratings with its file name minus the extension, so give the stimuli on a
-            slate different names. Raters get uploaded files under random names, but they can
+        *stimuli: File paths or https://, http:// or s3:// URLs. Raters get them in the given
+            order. The client uploads each file to the API, which accepts images, audio and
+            video of up to 20 MB per file. Mabyduck labels each stimulus's ratings with its file
+            name minus the extension. Raters get uploaded files under random names, but they can
             read a URL's path.
-        reference: A path to a file or a URL, as for a stimulus. Raters get the reference while
+        reference: A file path or URL, as for a stimulus. Raters get the reference while
             `showReference` is on in the experiment's config, as in
             `config={'pairwiseAudio': {'showReference': True}}`. Mabyduck turns it on by default
-            for `'pairwise_image'`, `'pairwise_video'` and `'mushra'`. For `'pairwise_audio'`,
-            `'rank_audio'` and the ACR types, it is off by default.
-        config: Settings for this slate in place of the experiment's settings, such as
-            `{'question': ..., 'description': ...}`. You can also pass the URL of a config file
-            with these settings.
-        meta: Plain JSON data, without NaN, dates or numpy numbers. You get it back with the
-            answer, under `meta['extra']`. Raters' browsers receive it too, so put opaque ids
-            here and keep model or condition names out.
+            for `'pairwise_image'`, `'pairwise_video'` and `'mushra'`.
+        config: Settings for this slate in place of the experiment's, such as
+            `{'question': ..., 'description': ...}`, or the URL of a config file.
+        meta: Plain JSON data. You get it back with the answer, under `meta['extra']`. Keep
+            model and condition names out of it, since raters' browsers receive it too.
 
     Raises:
         ValueError: Two stimuli have the same file name, minus the extension.
@@ -261,82 +179,35 @@ class Autoscale:
 
         target raters = waiting slates x seconds per slate / (drain_minutes x 60)
 
-    If the experiment has fewer raters than that, the client adds places to make up the
-    difference. It adds at most 10 per check, so it spreads the places for a sudden burst of
-    slates over a few minutes. The client counts only waiting slates. So if your loop stops
-    pushing whenever P slates are unanswered, the client recruits at most about
-    P x seconds per slate / (drain_minutes x 60) raters. For image pairs at the defaults, that
-    comes to a rater per 25 waiting slates. While 50 or fewer slates wait, the client keeps at
-    most about 2 raters on shift and adds places to replace them as their shifts end. To get
-    more raters, let the queue grow or lower `drain_minutes`.
+    When the experiment has fewer raters than the target, the client adds places for the
+    difference. It caps:
 
-    Mabyduck charges for places as the client adds them. Before each purchase, the client
-    fetches the current price per place from the costs endpoint and adds places at that price. The
-    client logs each purchase with its price, and each check with its arithmetic, at INFO
-    level. Python hides INFO logs by default, so call `logging.basicConfig(level=logging.INFO)`
-    to read them. Extra raters stay until their shift ends. Since a new rater takes a few
-    minutes to arrive, use shifts of about 10 minutes, even though you pay for less idle time
-    with shorter shifts. The client measures each new rater's wait from the purchase of a place
-    to the start of their shift. When a rater's shift is due to end before a replacement can
-    arrive, the client adds a place for the replacement ahead of time.
+    - the target at 100 raters
+    - new places at 10 per check
+    - untaken places at 10
 
-    The client measures seconds per slate as the time between a rater's consecutive answers. It
-    keeps a measurement only if slates were waiting for the rater throughout, so the
-    measurements include the rater's time loading media and pausing but leave out any wait for
-    work. At each check, the client averages the last 200 measurements together with
-    `seconds_per_slate`, giving `seconds_per_slate` the weight of 5 measurements. As
-    measurements accumulate, the client shifts its estimate from `seconds_per_slate` toward
-    their mean. With 5 measurements, the two count equally.
+    After a sudden backlog, the client adds places over several checks. For `'pairwise_audio'`
+    at the defaults, the target comes to a rater per 10 waiting slates. Use shifts of about 10
+    minutes, since a new rater takes a few minutes to arrive.
 
-    The client counts untaken places among the experiment's raters, so while Mabyduck recruits
-    slowly, the client pays only once for each place. It also keeps at most 10 untaken places,
-    since more barely speed up recruiting. Mabyduck keeps each added place on the experiment. If
-    you stop pushing while Mabyduck recruits slowly, it still fills those places later, so you
-    pay for raters' shifts on an empty queue. When you are done, abort the experiment in the app
-    at `LiveExperiment.url` to get a refund for every untaken place.
+    In Mabyduck's tests on 4 November 2026, a script pushed 20 audio slates a minute for 30
+    minutes, with 10-minute shifts. Each of those experiments ended with 31 to 33 places, at
+    about EUR 4 a place. The client logs each check and each purchase, with its price, at INFO
+    level.
 
-    The client stops adding raters for good after any of these:
-
-    - A purchase fails because the project is out of credits or over its spending limit.
-    - The experiment needs more raters but already has `max_raters` places.
-    - The feed thread stops on an error, which `poll()` raises.
-    - The experiment is aborted or in error.
-    - The API refuses to add places with HTTP 400, as it does after an abort or once the
-      experiment hits a limit.
-    - You call `LiveExperiment.close()`, or the program's main thread finishes.
-
-    After a purchase fails in any other way, the client logs a warning and tries again at the
-    next check.
-
-    If you reattach with `Client.live_experiment`, autoscaling stays off.
-
-    In these cases, where more raters are unlikely to help, the client holds off adding places
-    and resumes on its own afterwards:
-
-    - The answer feed has gone 3 minutes without a response.
-    - The app reports the experiment as paused. A paused experiment with every place used shows
-      as complete instead, so the client takes it for a running experiment and may add places
-      once. Mabyduck opens those places when you resume the experiment.
-    - Slates have waited 10 minutes without a first answer, for example while Mabyduck waits
-      for approval to recruit.
-    - Raters are on shift and slates are waiting, but no answer has arrived for 3 minutes (or
-      three slates' time, if longer).
-
-    The client logs a warning when a hold starts or its reason changes.
+    The client stops adding places once the experiment has `max_raters` places, or once the
+    project runs out of credits or hits its spending limit.
 
     Attributes:
-        max_raters: The cap on the experiment's places in total, counting the places from
-            launch. Each place is a paid shift, so you pay at most `max_raters` x the price of
-            a place. The client sets the limit on concurrent raters itself, up to 100.
+        max_raters: The client's limit on places over the whole run, including the places from
+            launch (2 by default). Since each place is a paid shift, you pay at most
+            `max_raters` x the price of a place.
         drain_minutes: The target time, in minutes, for raters to work through the waiting
-            slates. Defaults to 5. With a lower value, the client recruits more raters sooner
-            and keeps the queue shorter. With a higher value, you pay for less idle time.
-        seconds_per_slate: The starting estimate of rater-time per slate. As measurements
-            accumulate, the client shifts its estimate away from this value, as described
-            above. Optional. By default, `Client.launch_live_experiment` fills in the mean from
-            past Mabyduck sessions of the experiment's type, such as 12 s for
-            `'pairwise_image'` and 30 s for `'pairwise_audio'`, or 20 s for a type with no past
-            sessions.
+            slates. Defaults to 5. With a lower value, the client recruits more raters sooner.
+            With a higher value, you pay for less idle time.
+        seconds_per_slate: The starting estimate of rater-time per slate, which the client
+            moves toward the measured times. Defaults to the type's past mean, such as 30 s for
+            `'pairwise_audio'`, or 20 s for types without one.
     """
 
     max_raters: int
@@ -373,7 +244,7 @@ class Client:
         if not self.project:
             raise ValueError('Pass project, or set MABYDUCK_PROJECT.')
         self.base_url = base_url or os.environ.get('MABYDUCK_API_URL', 'https://api.mabyduck.com')
-        # Every thread shares this session, so requests reuse connections.
+        # The client shares this session across its threads, to reuse connections.
         self._http = requests.Session()
         self._http.headers['Authorization'] = f'Api-Key {self.api_key}'
 
@@ -385,72 +256,47 @@ class Client:
                                exclude_jobs: Iterable[str] | None = None,
                                cooldown_days: int | None = None,
                                autoscale: Autoscale | None = None) -> LiveExperiment:
-        """Creates and launches a live experiment, starting recruiting and billing.
+        """Creates and launches a live experiment. Mabyduck then recruits raters and bills you.
 
-        The client sends the experiment and its job to the API in a single request. Mabyduck
-        creates both, then launches the job a moment later. The client then waits up to 2
-        minutes for the launch to go through. A launch usually takes a few seconds.
+        The client waits up to 2 minutes for the launch, which usually takes a few seconds.
 
         Args:
             type: The experiment type, such as `'pairwise_audio'`.
             name: The experiment's name in the app.
-            question: Raters answer this question about every slate.
-            rater_pool: Mabyduck recruits raters from the pool with this id.
-                `request('GET', '/rater-pools/', params={'scope': 'available'})` lists this
-                project's available pools with their ids.
+            question: Raters answer this question by default.
+            rater_pool: Mabyduck recruits raters from the pool with this id. To list the
+                project's pools, call
+                `request('GET', '/rater-pools/', params={'scope': 'available'})`.
             shift_minutes: The length in minutes of each rater's paid shift, at most 30.
-            raters: Mabyduck recruits this many raters in total, one per place, across all
-                shifts. With `autoscale`, leave it unset: the client then opens 2 places at
-                launch and adds the rest as needed.
-            concurrent_raters: The limit on simultaneous raters. Further raters start as
-                earlier shifts end, so the experiment runs for about
-                `raters / concurrent_raters * shift_minutes` minutes. Defaults to Mabyduck's
-                maximum: usually 150, or as low as 10 while the project runs many jobs at once.
-                Mabyduck enforces the limit only on Prolific pools, so on other pools every
-                rater can start at once. With `autoscale`, leave it unset, since the client
-                then sets the limit itself.
+            raters: The number of places, each a paid shift for a rater. With `autoscale`,
+                the client opens 2 places at launch by default.
+            concurrent_raters: The limit on concurrent raters, which Mabyduck enforces on
+                Prolific pools only. Defaults to Mabyduck's maximum. With `autoscale`, leave it
+                unset.
             title: Mabyduck shows this title to raters.
             introduction: Mabyduck shows these instructions to raters before they start.
-            language: The language of the rating interface and the Prolific study description,
-                as a code such as `'fr'` or `'de'`. Defaults to English. Mabyduck shows
-                `question`, `title` and `introduction` as given, so write them in this language
-                yourself.
-            config: The experiment's interface settings, such as
-                `{'pairwiseAudio': {'showReference': True}}`.
+            language: A code such as `'fr'` for the language of the rating interface and the
+                Prolific study. Defaults to English. Write `question`, `title` and
+                `introduction` in this language yourself.
+            config: Interface settings, such as `{'pairwiseAudio': {'showReference': True}}`.
             hourly_rate_gbp: Raters' pay per hour, in GBP. Defaults to the platform's rate.
-            exclude_jobs: Ids of earlier jobs in this project, such as an earlier experiment's
-                `LiveExperiment.job_id`. Mabyduck keeps out their raters, for example to stop
-                the raters of one round's clips from judging the next round. Mabyduck rejects
-                the launch unless every id matches a job in this project. It applies
-                exclusions only when it recruits from a Prolific pool, and only to the raters
-                of listed jobs on Prolific. It also leaves this experiment's own raters out of
-                the exclusions. With a filter set on the Prolific pool, Mabyduck rejects the
-                launch if you pass exclusions.
-            cooldown_days: A look-back window in days, up to 3650. Mabyduck finds every job in
-                this project with raters in that window and keeps out all of their raters. Use
-                it in place of a job list to keep out every recent rater. Mabyduck applies it
-                together with `exclude_jobs` and keeps out a rater if either option excludes
-                them. Pass 0 or None to turn the cooldown off. The pool limits of
-                `exclude_jobs` apply here too.
-            autoscale: Settings for adding raters as slates pile up, described under
-                `Autoscale`.
+            exclude_jobs: Ids of earlier jobs in this project, such as `LiveExperiment.job_id`.
+                On Prolific pools, Mabyduck excludes the raters of these jobs. It rejects the
+                launch for an unknown id, or for any exclusion on a filtered Prolific pool.
+            cooldown_days: A look-back window in days, up to 3650. Mabyduck also excludes the
+                raters of this project's jobs in that window. Pass 0 or None to turn it off.
+            autoscale: `Autoscale` settings for adding raters as slates pile up.
 
         Returns:
             The launched experiment.
 
         Raises:
-            ValueError: `raters` is missing without `autoscale`, `autoscale` is combined with
-                `concurrent_raters`, or `raters` is more than `autoscale.max_raters`.
-            Error: The API rejected the experiment, for example over an unknown job id in
-                `exclude_jobs` or an exclusion on a Prolific pool with a filter set. The client
-                also raises this when the experiment does not launch within 2 minutes, for
-                example because the project is out of credits or over its spending limit. If
-                the job is still pending at that point, or the client fails to read its status,
-                Mabyduck may still launch the job later and bill it. If the create request
-                fails without a clear answer, through a dropped connection, a timeout or a
-                server error, Mabyduck may have created the experiment anyway, in which case it
-                goes on to launch and bill the experiment. In each of these cases, the error
-                message warns about the later launch. Check the app before launching again.
+            ValueError: You set neither `raters` nor `autoscale`, set both `autoscale` and
+                `concurrent_raters`, or set `raters` above `autoscale.max_raters`.
+            Error: The API rejected the experiment, or the experiment did not launch within 2
+                minutes, for example because the project is out of credits or over its spending
+                limit. When Mabyduck may still launch and bill the experiment, the client says
+                so in the error message. Check the app before launching again.
         """
         experiment = {'type': type, 'name': name, 'question': question, 'title': title,
                       'introduction': introduction, 'language': language, 'config': config}
@@ -466,9 +312,8 @@ class Client:
             if autoscale.seconds_per_slate is None:
                 seconds = SECONDS_PER_SLATE.get(type, DEFAULT_SECONDS_PER_SLATE)
                 autoscale = replace(autoscale, seconds_per_slate=seconds)
-            # Prolific fixes its limit on concurrent raters at launch, so the client sets the limit
-            # to max_raters, capped at MAX_CONCURRENT_RATERS. Mabyduck lowers its default limit
-            # for busy projects but keeps an explicit limit as sent.
+            # Prolific fixes the limit on concurrent raters at launch, so the client sets it to
+            # max_raters, up to MAX_CONCURRENT_RATERS.
             concurrent_raters = min(autoscale.max_raters, MAX_CONCURRENT_RATERS)
         elif raters is None:
             raise ValueError('Set raters, or use autoscale.')
@@ -478,13 +323,11 @@ class Client:
                'strategy': strategy, 'hourly_rate_gbp': hourly_rate_gbp,
                'exclude_jobs': list(exclude_jobs) if exclude_jobs is not None else None,
                'cooldown_days': cooldown_days}
-        # The API refuses an explicit null for several of these fields, so the client drops unset
-        # fields.
+        # The API refuses an explicit null for several fields, so the client drops unset ones.
         body = {'experiment': {k: v for k, v in experiment.items() if v is not None},
                 'job': {k: v for k, v in job.items() if v is not None}}
-        # The client retries this only on a rate limit, since the rate limiter turns the request
-        # away before the API gets it. After a lost response, Mabyduck may already have created
-        # the experiment. For a resent request, it launches and bills a second experiment.
+        # The client retries this request only on a rate limit, since Mabyduck launches and bills
+        # a second experiment if the client resends it after a lost response.
         try:
             data = self.request('POST', '/workflows/create/', body=body, retries=0)
             experiment_id, job_id = data['experiment']['id'], data['job']['id']
@@ -502,10 +345,9 @@ class Client:
     def live_experiment(self, experiment_id: str, *, since: str | None = None) -> LiveExperiment:
         """Reattaches to an earlier live experiment, for example after a restart.
 
-        The client reattaches without autoscaling, so the experiment has only its paid places.
-        Once the raters in those places finish their shifts, slates from later pushes stay
-        unrated. To keep autoscaling after a restart, launch a new experiment for new slates and
-        keep reading answers from the old one.
+        Because the client reattaches without autoscaling, new slates go unrated once the paid
+        shifts end. To keep autoscaling after a restart, launch a new experiment for new slates
+        and keep reading answers from the old one.
 
         Args:
             experiment_id: The experiment's id.
@@ -531,19 +373,10 @@ class Client:
                 retries: int | None = None) -> Any:
         """Calls the API under this project and retries each failure when a resend is safe.
 
-        A rate limiter turns away rate-limited requests (HTTP 429) before the API gets them, so
-        the client retries those for every method, up to 30 times in a row. Before each retry,
-        the client waits for the delay in the response's `Retry-After` header, or for a short
-        backoff when the header is missing. The client retries these other failures `retries`
-        times, after a jittered backoff of up to about 12 s:
-
-        - dropped connections and timeouts
-        - server errors (HTTP 500, 502, 503 and 504)
-        - successful responses with a body other than JSON
-
-        By default, the client retries a GET up to 6 times and sends other methods once, since a
-        POST can fail after the API has already acted on it, for example by adding places. The
-        API then repeats the action for a resent POST.
+        The client resends rate-limited requests (HTTP 429) for every method, up to 30 times in
+        a row before it raises `Error` with status 429. After dropped connections, timeouts and
+        server errors, it resends up to `retries` times, with backoff. The API repeats the action
+        of a resent POST, such as adding places, so by default the client sends a POST once.
 
         Args:
             method: The HTTP method.
@@ -598,9 +431,8 @@ class Client:
     def _wait_for_launch(self, experiment_id: str, job_id: str) -> None:
         """Waits while a new experiment's job is pending, then raises if the job did not launch.
 
-        The API launches the job a moment after creating it, once its empty dataset is ready. If
-        the project is out of credits or over its spending limit, the API leaves the job as a
-        draft.
+        Mabyduck leaves the job as a draft if the project is out of credits or over its spending
+        limit.
         """
         path = f'/experiments/{experiment_id}/jobs/{job_id}/'
         deadline = time.monotonic() + LAUNCH_WAIT
@@ -632,15 +464,9 @@ class Client:
 class LiveExperiment:
     """A launched live experiment, for pushing slates and polling for answers.
 
-    The client runs these background threads:
-
-    - A feed thread starts with this object and reads answers into memory until `poll()` takes
-      them.
-    - With autoscaling, a scaling thread also starts with this object and adds raters as slates
-      pile up.
-    - Up to 4 upload threads start as you push slates and send the slates to the API.
-
-    To stop them, call `close()` or leave the `with` block. Your threads can share an instance.
+    The client reads answers and uploads slates in background threads until you call `close()`
+    or leave the `with` block. With autoscaling, it also adds raters. Your threads can share an
+    instance.
 
     Attributes:
         id: The experiment's id.
@@ -653,26 +479,7 @@ class LiveExperiment:
     def __init__(self, client: Client, experiment_id: str, job_id: str, *,
                  since: str | None = None, autoscale: Autoscale | None = None,
                  shift_minutes: float | None = None):
-        """Starts the thread for reading answers and, with `autoscale`, the thread for adding
-        raters. The upload threads start later, as you push slates.
-
-        `Client.launch_live_experiment` and `Client.live_experiment` create this object for
-        you, so you rarely need to call this yourself.
-
-        Args:
-            client: The client for API requests.
-            experiment_id: The experiment's id.
-            job_id: The id of its live job.
-            since: An earlier value of `cursor`. The client skips answers up to it.
-            autoscale: The `Autoscale` settings for adding raters as slates pile up. Fill in
-                their `seconds_per_slate` before passing them.
-            shift_minutes: The length in minutes of each rater's shift. The client uses this
-                value until the first autoscaling check, then reads the length from the
-                experiment at every check.
-
-        Raises:
-            ValueError: `autoscale.seconds_per_slate` is unset.
-        """
+        """`Client.launch_live_experiment` and `Client.live_experiment` create this object."""
         if autoscale is not None and autoscale.seconds_per_slate is None:
             raise ValueError('Set autoscale.seconds_per_slate; launch_live_experiment fills it '
                              'in from the experiment type.')
@@ -686,8 +493,8 @@ class LiveExperiment:
         self._lock = threading.Lock()
         self._uploaded = threading.Condition(self._lock)  # Notified as each upload ends.
         self._closed = threading.Event()
-        # Keys of pushed slates. The client removes a key when its upload fails, the caller
-        # cancels its future or poll() returns its answer.
+        # Keys of pushed slates. The client removes a slate's key after a failed upload or
+        # cancelled future, or once poll() returns its answer.
         self._pending: set[str] = set()
         self._delivered: set[str] = set()  # Slates with an answer from the feed.
         self._unpolled: set[str] = set()  # Answered slates, until poll() returns their answers.
@@ -730,9 +537,8 @@ class LiveExperiment:
 
     @property
     def pending(self) -> int:
-        """The number of pending slates. The client starts counting a slate when `push()` queues
-        it in this process and stops once its upload fails, the caller cancels its future or
-        `poll()` returns its answer."""
+        """Counts this process's pushed slates, dropping each when `poll()` returns its answer
+        or its upload fails."""
         with self._lock:
             return len(self._pending)
 
@@ -740,24 +546,15 @@ class LiveExperiment:
     def staffing(self) -> dict:
         """The results of the latest autoscaling check, as a dict.
 
-        The dict stays empty until the first check, about a minute after launch. It holds:
+        The dict stays empty until the first check, about a minute after launch. Its keys
+        include:
 
-        - `time`: seconds since the epoch.
         - `waiting`: queued slates without a rater holding them.
-        - `seconds_per_slate`: the current estimate of rater-time per slate.
-        - `needed`: the target number of raters, at most 100.
-        - `have`: raters on shift or recruited, minus those about to leave.
-        - `places`: the experiment's places so far.
-        - `added`: the number of places from this check's purchase. It is 0 when the purchase
-          fails or its response is lost. If a purchase with a lost response went through, a
-          later check's `places` includes its places.
-        - `lead_seconds`: the lead time for replacing a rater before their shift ends.
+        - `needed`: the target number of raters.
+        - `places`: the places before this check.
+        - `added`: new places from this check, or 0 after a failed purchase.
         - `held`: this check's reason for holding off adding places, or None.
         - `stopped`: the reason for stopping autoscaling for good, or None.
-        - `push_rate`: slates queued per second lately.
-        - `untaken`: places still without a rater.
-
-        If autoscaling stops before a full check, the client updates only `time` and `stopped`.
         """
         with self._lock:
             return dict(self._staffing)
@@ -766,29 +563,20 @@ class LiveExperiment:
         """Queues slates for rating, without waiting for them to upload.
 
         The client reads each slate's files, meta and config right away, so once this returns
-        you may change them or delete the files. A background thread then sends each slate to
-        the API in a request of its own. With up to 4 uploads running at once, slates arrive at
-        the API in no particular order. Since the API accepts about 100 requests a minute and
-        the feed thread uses up to 30 of them, the extra slates wait their turn to upload when
-        you push more than about 60 a minute.
-
-        To keep memory bounded, `push()` adds the size of this slate's base64-encoded files to
-        the size of the upload backlog. While the total is over 256 MiB (about 200 MB of files),
-        `push()` waits for earlier uploads to finish. It returns at once, however large the
-        slate, when the backlog is empty. A call from a done-callback in an upload thread also
-        returns at once.
+        you may change them or delete the files. The slates arrive in the queue in no
+        particular order. When you push more than about 60 slates a minute, the API rate-limits
+        the extra uploads, which the client retries. `push()` blocks while more than about 200 MB
+        of files are waiting to upload.
 
         Args:
-            slates: A slate, or several (a list, for example), queued in order.
+            slates: A slate, or several, such as a list.
 
         Returns:
-            For a single slate, a future, completed with None once the slate is in the queue.
-            For several, a list of such futures in the same order. You may ignore them. If the
-            client fails to queue a slate, for example because the API rejected one of its
-            files, it logs the failure and stores the `Error` in the slate's future, for
-            `result()` to raise. If the client gave up on a slate after its retries, the slate
-            may still have arrived in the queue, in which case its answer still comes in. To
-            withdraw a slate, cancel its future before its upload starts.
+            A future for a single slate, or a list of futures in the same order for several.
+            You may ignore them. A future completes with None once its slate is in the queue.
+            If the upload fails, the client logs the failure and stores the `Error` in the
+            future for `result()` to raise. Even then, the slate may have arrived in the queue,
+            in which case its answer comes in as usual.
 
         Raises:
             TypeError: A slate's meta or config holds a non-JSON value, such as a numpy integer
@@ -807,10 +595,8 @@ class LiveExperiment:
         """Queues a single slate, as described under `push`."""
         if self._closed.is_set():
             raise RuntimeError('The experiment is closed.')
-        # The client copies meta and config through JSON here, so that:
-        # - json.dumps raises any encoding error in the caller's thread
-        # - the pushed slate keeps the values from the moment of the push, even if the caller
-        #   edits them later
+        # The client round-trips meta and config through JSON, to raise encoding errors in the
+        # caller's thread and to copy the values at the moment of the push.
         copied = json.loads(json.dumps({'meta': slate.meta, 'config': slate.config},
                                        allow_nan=False))
         key = uuid.uuid4().hex
@@ -822,8 +608,7 @@ class LiveExperiment:
             item['config'] = copied['config']
         files = [*item['stimuli'], item.get('reference')]
         size = sum(len(file['data']) for file in files if isinstance(file, dict))
-        # Upload threads run done-callbacks. A push from a done-callback skips the wait below, so
-        # its upload thread stays free for the remaining uploads.
+        # The client skips the wait below when a done-callback on an upload thread calls push().
         uploader = getattr(self._local, 'uploader', False)
         with self._uploaded:
             # With an empty backlog, the client queues any slate at once, however large.
@@ -832,41 +617,38 @@ class LiveExperiment:
             if self._closed.is_set():
                 raise RuntimeError('The experiment is closed.')
             future = self._uploads.submit(self._send, key, item, size)
-            # The client registers the slate before the upload thread can check for it, since
-            # the answer can arrive before the upload request returns.
+            # Since a slate's answer can arrive before its upload request returns, the client
+            # registers the slate while it holds the lock, which the upload and feed threads take
+            # before they handle a slate.
             self._pending.add(key)
             self._backlog += size
 
         def withdraw(future: Future) -> None:
-            # When the caller cancels the future before its upload starts, the pool drops the
-            # call to `_send`, so this callback removes the slate from the counts instead.
+            # This callback removes the slate from the counts if its future gets cancelled before
+            # the upload starts, since the pool then skips `_send`.
             if future.cancelled():
                 with self._uploaded:
                     self._pending.discard(key)
                     self._backlog -= size
                     self._uploaded.notify_all()
 
-        # The client adds the callback after releasing the lock, since add_done_callback runs
-        # the callback at once on a finished future.
+        # add_done_callback runs the callback at once on a finished future, so the client adds
+        # it outside the lock.
         future.add_done_callback(withdraw)
         return future
 
     def poll(self) -> list[dict]:
         """Returns any new answers since the last call, without waiting.
 
-        Each answer is a rated slate in the format of the API's slates endpoints. The answers
-        come in rating order, one per rated slate. Rarely, the client queues a slate twice by
-        retrying its upload. This object then returns the slate's answer once. After you
-        reattach with `Client.live_experiment`, the new object can also return the second
-        copy's answer. To recognize repeats, put an id of your own in each slate's meta.
+        The answers come in rating order, as rated slates in the format of the API's slates
+        endpoints. After you reattach with `Client.live_experiment`, an answer rarely arrives
+        twice.
 
         Raises:
             Error: The answer feed stopped for good, for example because someone revoked the
-                API key or the experiment went into error. After an abort with a place still
-                untaken, the client keeps reading for 1.5 shift lengths from when it finds the
-                abort, to leave time for shifts to run over by up to half their length. Then it
-                stops the feed. `poll()` returns any earlier answers first, then raises on the
-                next call.
+                API key or the experiment went into error. After an abort, the client keeps
+                reading answers for 1.5 shift lengths, so the raters on shift can finish.
+                `poll()` returns any earlier answers first, then raises on the next call.
         """
         with self._lock:
             answers, self._answers = self._answers, []
@@ -881,25 +663,20 @@ class LiveExperiment:
         """Stops adding raters, waits for pushed slates to finish uploading, and stops reading
         answers.
 
-        If you interrupt it, with Ctrl-C for example, the client cancels the queued uploads and
-        lets the running ones finish.
-
-        Afterwards, `poll()` keeps returning the answers from before the close. To read later
-        answers, pass `cursor` to `Client.live_experiment`. You still pay for the places from
-        earlier purchases. Raters on shift keep rating until their shifts end. To get a refund
-        for untaken places, abort the experiment in the app at `url`.
+        Afterwards, `poll()` returns the answers from before the close. You can read later
+        answers with `Client.live_experiment(id, since=cursor)`. Raters on shift keep rating
+        until their shifts end. Once you abort the experiment in the app at `url`, Mabyduck stops
+        filling untaken places and refunds them.
         """
         with self._uploaded:
             self._closed.set()
             self._uploaded.notify_all()  # Wakes any blocked push() call, which then raises.
         try:
-            # Waits for a purchase in progress. _add_places checks _closed under this lock and
-            # returns 0 once it is set.
+            # Waits out any purchase in progress, since _add_places checks _closed under this lock.
             with self._buying:
                 pass
-            # In a done-callback, close() runs on an upload thread. There it shuts the pool down
-            # without waiting, since shutdown(wait=True) waits for every upload thread, the
-            # calling one included.
+            # From a done-callback on an upload thread, close() shuts the pool down without
+            # waiting, since shutdown(wait=True) waits for the calling thread as well.
             self._uploads.shutdown(wait=not getattr(self._local, 'uploader', False))
         except BaseException:  # On Ctrl-C, for example, the client cancels the queued uploads.
             self._uploads.shutdown(wait=False, cancel_futures=True)
@@ -915,10 +692,8 @@ class LiveExperiment:
     def _send(self, key: str, item: dict, size: int) -> None:
         """Uploads a slate, in an upload thread."""
         try:
-            # The client retries this, since `_ingest` skips the second answer when the slate
-            # ends up in the queue twice. Although the API answers within seconds, a slow upload
-            # to its storage can take a minute, so the client waits up to 90 s for a response
-            # before it resends the slate.
+            # The client retries this upload, since `_ingest` skips a slate's second answer.
+            # A slow upload to storage can take a minute, hence the 90 s timeout.
             self.client.request('POST', self._path + '/queue/', body={'slates': [item]},
                                 timeout=90, retries=6)
         except Exception as e:
@@ -926,9 +701,8 @@ class LiveExperiment:
             with self._lock:
                 if key not in self._delivered:
                     self._pending.discard(key)
-            # The original error's traceback holds the slate's files. Since a future keeps its
-            # error for as long as the caller keeps the future, the client raises a fresh error
-            # below.
+            # The original error's traceback holds the slate's files, so the future gets a fresh
+            # error.
             failure = Error(str(e), getattr(e, 'status', None))
         else:
             failure = None
@@ -970,8 +744,8 @@ class LiveExperiment:
                     self._ingest(data['results'], now)
                     self._fetched = data['cursor'] or self._fetched
                     self._feed_ok = now
-                # The client checks this after the read, so its last read starts after the last
-                # shift ended.
+                # The client checks this after the read, so that its final read starts after the
+                # last shift has ended.
                 if drain_until is not None and started >= drain_until:
                     self._end_feed(Error("The experiment was aborted, and its raters' shifts "
                                          'have ended.'))
@@ -1001,8 +775,8 @@ class LiveExperiment:
         """Takes in answers from the feed. Call with the lock held."""
         for answer in answers:
             if self._autoscale is not None:
-                # The client measures the rater's time before taking the slate out of the queue,
-                # since the queue held the slate throughout that time.
+                # The client measures before it removes the slate from the queue, since the slate
+                # stayed queued while the rater worked on it.
                 self._measure(answer, now)
             self._last_answer = now
             extra = answer['meta'].get('extra', {})
@@ -1020,12 +794,8 @@ class LiveExperiment:
         self._update_short(now)
 
     def _measure(self, answer: dict, now: float) -> None:
-        """Records the rater-time for an answer. Call with the lock held.
-
-        The rater-time runs from the rater's previous answer to this one. The client keeps it
-        only if slates were waiting throughout, so that the rater spent all of it on rating. The
-        client pools every rater's times, so their mean equals total rating time / slates rated.
-        """
+        """Records the time from the rater's previous answer to this one, if slates were waiting
+        throughout. Call with the lock held."""
         session = answer.get('session_id')
         try:
             rated = _timestamp(answer.get('date_updated'))
@@ -1039,9 +809,8 @@ class LiveExperiment:
             return
         gap = rated - shift.last_rated
         last_short = now if self._short else self._last_short
-        # Both answers in a gap come from the same shift, so the client drops any gap longer than
-        # a shift plus ACTIVE_SECONDS. A gap from a rater's break then adds at most that long to
-        # the measured times.
+        # The client measures gaps within a shift, so it drops a gap if it exceeds a shift plus
+        # ACTIVE_SECONDS.
         longest = self._shift_seconds + ACTIVE_SECONDS
         if 0 < gap <= longest and last_short < shift.last_seen - FEED_DELAY:
             self._gaps.append(gap)
@@ -1049,28 +818,24 @@ class LiveExperiment:
         shift.last_rated = max(shift.last_rated, rated)
 
     def _seconds_per_slate(self) -> float:
-        """Returns rater-time per slate. It averages the measured times together with the
-        starting value from `Autoscale.seconds_per_slate`, giving the starting value the weight
-        of PRIOR_WEIGHT measurements. Without autoscaling, it returns the plain mean of the
-        measured times, or 0 without any. Call with the lock held."""
+        """Returns rater-time per slate by averaging the measured times with PRIOR_WEIGHT copies
+        of `Autoscale.seconds_per_slate`. Call with the lock held."""
         if self._autoscale is None:
             return sum(self._gaps) / len(self._gaps) if self._gaps else 0.0
         prior = self._autoscale.seconds_per_slate
         return (PRIOR_WEIGHT * prior + sum(self._gaps)) / (PRIOR_WEIGHT + len(self._gaps))
 
     def _active(self, now: float) -> int:
-        """Counts the raters with a recent answer, who may hold slates. Call with the lock held."""
+        """Counts the raters with a recent answer, since each may still hold slates. Call with
+        the lock held."""
         window = max(ACTIVE_SECONDS, 3 * self._seconds_per_slate())
         return sum(now - shift.last_seen <= window for shift in self._shifts.values())
 
     def _update_short(self, now: float) -> None:
-        """Notes if raters might have run out of work. Call with the lock held.
+        """Notes if raters might have run out of work: with at most SLATES_PER_RATER queued
+        slates per active rater, a rater may be waiting for a slate. Call with the lock held.
 
-        When the queue holds at most SLATES_PER_RATER slates for each active rater, the raters
-        may have taken every queued slate, so a rater may be waiting for one. The client calls
-        this whenever a slate enters the queue or an answer arrives, since the queue changes
-        only then. Between calls, `_short` can lag behind, because the count of active raters
-        falls as raters' latest answers age past the active window.
+        The client calls this as slates enter the queue and answers arrive.
         """
         short = len(self._queued) <= SLATES_PER_RATER * self._active(now)
         if short or self._short:
@@ -1080,8 +845,8 @@ class LiveExperiment:
     def _note_places(self, places: int, now: float) -> None:
         """Records an addition time for each new place. Call with the lock held.
 
-        The client dates new places to this process's latest request for places, or to the
-        launch at the first check. When places appear without a request since the last check,
+        The client dates new places to this process's latest request for places, treating the
+        launch as the first request. When places appear without a request since the last check,
         for example after a top-up in the app, the client dates them to the current time.
         """
         added = self._last_add if self._last_add is not None else now
@@ -1092,10 +857,9 @@ class LiveExperiment:
         """Returns the lead time for replacing a rater before their shift ends. Call with the
         lock held.
 
-        The client sorts the shifts by start time and pairs them in order with the places,
-        oldest first. If a rater takes a place and never answers, the client pairs each later
-        shift with the place before its own, so it measures longer waits and sets a longer
-        lead. The client caps the lead at half a shift.
+        The client matches the shifts to the places in time order and takes the median wait
+        across the pairs. When a rater takes a place and never answers, the later waits come out
+        longer.
         """
         starts = sorted(shift.first_seen - SHIFT_START_SECONDS for shift in self._shifts.values())
         waits = [start - added for start, added in zip(starts, self._place_times)]
@@ -1114,8 +878,7 @@ class LiveExperiment:
         if self._last_answer is None and waiting and now - self._last_short > NO_ANSWER_SECONDS:
             return (f'slates have waited {NO_ANSWER_SECONDS / 60:.0f} minutes and no answer has '
                     'arrived; the experiment may be waiting for approval, or no rater qualifies')
-        # The client counts quiet time from the last answer, or from the start of the wait if
-        # that came later, since raters answer only slates in the queue.
+        # The client counts quiet time from the later of the last answer and the wait's start.
         quiet = now - max(self._last_answer or 0.0, self._last_short)
         stall_after = max(STALL_SECONDS, 3 * seconds)
         if on_shift and waiting and quiet > stall_after:
@@ -1140,9 +903,8 @@ class LiveExperiment:
         with self._lock:
             feed_error = self._error
         if feed_error is not None:
-            # Once the feed stops, the client receives no answers and keeps counting every
-            # queued slate as waiting. Its target number of raters then grows at every check, so
-            # the client stops autoscaling here.
+            # Without the feed, the client counts every queued slate as waiting, so it stops
+            # autoscaling to keep the target from rising each check.
             self._stop(f'the answer feed stopped on an error ({feed_error})', self._clock())
             return
         job = self.client.request('GET', self._path + '/')
@@ -1166,9 +928,8 @@ class LiveExperiment:
             # Raters rate only slates in the server's queue. Each active rater may hold up to
             # SLATES_PER_RATER of them.
             waiting = max(0, len(self._queued) - SLATES_PER_RATER * active)
-            # Time left on each unfinished shift. The client counts a rater as leaving only while
-            # their shift has time left. Once a shift runs past its end, the rater finishes
-            # shortly or Mabyduck offers the place again.
+            # Seconds until each unfinished shift ends. The client expects a rater past their
+            # shift to finish soon, or Mabyduck to offer the place again.
             left = [shift.end(self._shift_seconds) - now
                     for session, shift in self._shifts.items() if session not in finished]
             leaving = sum(0 < t <= lead for t in left)
@@ -1183,7 +944,7 @@ class LiveExperiment:
         needed = math.ceil(PUSH_RATE_WEIGHT * push_rate * seconds
                            + waiting * seconds / (settings.drain_minutes * 60))
         needed = min(needed, MAX_CONCURRENT_RATERS)
-        # Each unfinished place stands for a rater on shift or a future rater.
+        # The client counts each unfinished place as a rater on shift or a future rater.
         have = max(0, places - len(finished) - leaving)
         if needed > have and places >= settings.max_raters:
             self._stop(f'the experiment has max_raters ({settings.max_raters}) places', now)
@@ -1211,8 +972,8 @@ class LiveExperiment:
                               'push_rate': push_rate, 'untaken': untaken}
 
     def _stop(self, reason: str, now: float) -> None:
-        """Stops adding raters for good, recording the reason in `staffing` and the log. Later
-        calls keep the first reason."""
+        """Stops adding raters for good and records the first reason in `staffing` and the
+        log."""
         with self._lock:
             if self._stopped is not None:
                 return
@@ -1221,11 +982,10 @@ class LiveExperiment:
         logger.warning('Autoscaling stopped: %s.', reason)
 
     def _add_places(self, count: int, now: float) -> int:
-        """Fetches a fresh price token from the costs endpoint, then adds places for more raters
-        at that price.
+        """Fetches a price token from the costs endpoint, then adds places at that price.
 
         Args:
-            count: The number of places to add.
+            count: The purchase size, in places.
             now: The time of this check.
 
         Returns:
@@ -1235,14 +995,13 @@ class LiveExperiment:
         try:
             costs = self.client.request('GET', self._path + '/costs/')
             with self._buying:
-                # close() ran, or the program started ending, while the client fetched the price.
+                # close() ran, or the program began to exit, while the client fetched the price.
                 if self._closed.is_set() or _EXITING.is_set():
                     return 0
                 with self._lock:
                     self._last_add = self._clock()
-                # The client retries this only on a rate limit, since the rate limiter turns the
-                # request away before the API gets it. For a resent request after a lost
-                # response, the API can add the places a second time, at a second charge.
+                # The client retries this request only on a rate limit, since Mabyduck adds and
+                # charges for the places twice if the client resends it after a lost response.
                 self.client.request('POST', self._path + '/add-sessions/', retries=0,
                                     body={'num_sessions': count, 'token': costs['token']})
         except Error as e:
@@ -1262,7 +1021,7 @@ class LiveExperiment:
 
 @dataclass
 class _Shift:
-    """The client's record of a rater's shift, built from the answer feed. Times are seconds
+    """The client's record of a rater's shift, built from the answer feed, with times in seconds
     since the epoch."""
 
     first_seen: float  # Arrival time of the shift's first answer in this process.
@@ -1282,7 +1041,7 @@ def _transient(error: Exception) -> bool:
 
 
 def _backoff(attempt: int) -> float:
-    """Returns the seconds to wait before the next try: about 1, 2, 4, then 8, with jitter."""
+    """Returns the wait before the next try, in seconds: about 1, 2, 4, then 8, with jitter."""
     return min(2**attempt, 8) * random.uniform(0.5, 1.5)
 
 
