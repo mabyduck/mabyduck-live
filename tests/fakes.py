@@ -20,7 +20,7 @@ class FakeAPI(ml.Client):
 
     def __init__(self):
         super().__init__(api_key='key', project='p1')
-        self.places = 2
+        self.num_sessions = 2
         self.shift_minutes = 5
         self.status = 'active'
         self.statuses: list[str] = []  # Served by the job endpoint, one a request, before status.
@@ -71,10 +71,10 @@ class FakeAPI(ml.Client):
             return {'experiment': {'id': 'x1'}, 'job': {'id': 'j1'}}
         if path == '/experiments/x1/jobs/j1/':
             status = self.statuses.pop(0) if self.statuses else self.status
-            return {'status': status, 'num_sessions': self.places,
+            return {'status': status, 'num_sessions': self.num_sessions,
                     'config': {'strategy': {'type': 'live', 'shift_minutes': self.shift_minutes}}}
         if path == '/experiments/x1/sessions/':
-            # Another job's finished session, which must not count as one of this job's places.
+            # Another job's finished session, which must not count as one of this job's sessions.
             return [{'id': s, 'job_id': 'j1'} for s in self.finished] + [
                 {'id': 'other', 'job_id': 'j2'}]
         if path == '/experiments/x1/jobs/j1/costs/':
@@ -84,11 +84,11 @@ class FakeAPI(ml.Client):
             assert body['token'] == 'signed'
             if isinstance(self.fail_add, int):
                 raise ml.Error('refused', self.fail_add)
-            self.places += body['num_sessions']
+            self.num_sessions += body['num_sessions']
             self.added.append(body['num_sessions'])
             if self.fail_add == 'lost':
                 raise ml.Error('connection reset after the server took the request')
-            return {'num_sessions': self.places}
+            return {'num_sessions': self.num_sessions}
         raise AssertionError(f'unexpected request {method} {path}')
 
 

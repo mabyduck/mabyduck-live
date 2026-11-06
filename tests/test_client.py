@@ -52,7 +52,7 @@ def client(transport, monkeypatch):
 
 
 def test_a_post_whose_connection_drops_is_sent_once(client, transport, sleeps):
-    # The API may have acted on it, so sending it again could, say, buy places twice.
+    # The API may have acted on it, so sending it again could, say, buy sessions twice.
     transport.replies = [requests.ConnectionError('reset')] * 10
     with pytest.raises(ml.Error) as raised:
         client.request('POST', '/x/', body={})
@@ -85,7 +85,7 @@ def test_a_launch_left_as_a_draft_raises(api, monkeypatch):
     api.statuses = ['pending', 'draft']
     with pytest.raises(ml.Error, match='did not launch'):
         api.launch_live_experiment('pairwise_audio', name='n', question='q', rater_pool='p',
-                                   shift_minutes=10, raters=2)
+                                   shift_minutes=10, sessions=2)
 
 
 def test_a_launch_whose_response_was_lost_warns_it_may_exist(client, transport, sleeps):
@@ -94,11 +94,11 @@ def test_a_launch_whose_response_was_lost_warns_it_may_exist(client, transport, 
     transport.replies = [requests.ConnectionError('reset')]
     with pytest.raises(ml.Error, match='may have been created'):
         client.launch_live_experiment('pairwise_audio', name='n', question='q', rater_pool='p',
-                                      shift_minutes=10, raters=2)
+                                      shift_minutes=10, sessions=2)
     assert transport.calls == ['POST']
 
 
-def test_launch_with_autoscale_opens_two_places_and_allows_the_budget_at_once(api):
+def test_launch_with_autoscale_opens_two_sessions_and_allows_the_budget_at_once(api):
     with api.launch_live_experiment(
             'pairwise_audio', name='n', question='q', rater_pool='p', shift_minutes=5,
             autoscale=ml.Autoscale(max_sessions=50)) as experiment:
@@ -133,13 +133,23 @@ def test_launch_rejects_conflicting_settings(api):
         api.launch_live_experiment('pairwise_audio', concurrent_raters=5, autoscale=autoscale,
                                    **common)
     with pytest.raises(ValueError):
-        api.launch_live_experiment('pairwise_audio', raters=11, autoscale=autoscale, **common)
+        api.launch_live_experiment('pairwise_audio', sessions=11, autoscale=autoscale, **common)
     with pytest.raises(ValueError):
-        api.launch_live_experiment('pairwise_audio', **common)  # No raters, no autoscale.
+        api.launch_live_experiment('pairwise_audio', **common)  # No sessions, no autoscale.
     with pytest.raises(ValueError):
         ml.Autoscale(max_sessions=10, drain_minutes=0)
     with pytest.raises(ValueError):
         ml.Autoscale(max_sessions=10, seconds_per_slate=0)
+
+
+def test_raters_still_sets_the_number_of_sessions(api):
+    common = dict(name='n', question='q', rater_pool='p', shift_minutes=5)
+    with pytest.warns(DeprecationWarning):
+        with api.launch_live_experiment('pairwise_audio', raters=8, **common):
+            pass
+    assert api.created['job']['num_sessions'] == 8
+    with pytest.raises(ValueError):
+        api.launch_live_experiment('pairwise_audio', sessions=8, raters=8, **common)
 
 
 def test_paths_are_uploaded_and_urls_pass_through(tmp_path):

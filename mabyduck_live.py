@@ -20,6 +20,7 @@ import statistics
 import threading
 import time
 import uuid
+import warnings
 from collections import deque
 from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -65,7 +66,7 @@ MAX_SHIFT_FACTOR = 1.5
 # Seconds between staffing checks.
 SCALE_INTERVAL = 60.0
 # The client opens this many sessions at an autoscaled launch, so Mabyduck recruits at once.
-LAUNCH_PLACES = 2
+LAUNCH_SESSIONS = 2
 # The client's limit on concurrent raters for an autoscaled experiment.
 MAX_CONCURRENT_RATERS = 100
 # The client's limit on new sessions per check.
@@ -171,16 +172,17 @@ class Slate:
 
 @dataclass(frozen=True)
 class Autoscale:
-    """Settings for recruiting raters as slates pile up, in place of a fixed number of `raters`
-    at launch.
+    """Settings for recruiting raters as slates pile up, in place of a fixed number of
+    `sessions` at launch.
 
     Once a minute, the client sets a target number of raters, enough to rate every waiting slate
     within `drain_minutes`:
 
         target raters = waiting slates x seconds per slate / (drain_minutes x 60)
 
-    When the experiment has fewer raters than the target, the client adds sessions for the
-    difference. It caps:
+    The client counts each unfinished session toward the target, including untaken ones, but
+    leaves out shifts about to end. When the count falls short of the target, the client adds
+    sessions for the difference. It caps:
 
     - the target at 100 raters
     - new sessions at 10 per check
@@ -249,13 +251,14 @@ class Client:
         self._http.headers['Authorization'] = f'Api-Key {self.api_key}'
 
     def launch_live_experiment(self, type: str, *, name: str, question: str, rater_pool: str,
-                               shift_minutes: float, raters: int | None = None,
+                               shift_minutes: float, sessions: int | None = None,
                                concurrent_raters: int | None = None, title: str | None = None,
                                introduction: str | None = None, language: str | None = None,
                                config: dict | None = None, hourly_rate_gbp: float | None = None,
                                exclude_jobs: Iterable[str] | None = None,
                                cooldown_days: int | None = None,
-                               autoscale: Autoscale | None = None) -> LiveExperiment:
+                               autoscale: Autoscale | None = None,
+                               raters: int | None = None) -> LiveExperiment:
         """Creates and launches a live experiment. Mabyduck then recruits raters and bills you.
 
         The client waits up to 2 minutes for the launch, which usually takes a few seconds.
@@ -268,7 +271,7 @@ class Client:
                 project's pools, call
                 `request('GET', '/rater-pools/', params={'scope': 'available'})`.
             shift_minutes: The length in minutes of each rater's paid shift, at most 30.
-            raters: The number of sessions, each a paid shift for a rater. With `autoscale`,
+            sessions: The number of sessions, each a paid shift for a rater. With `autoscale`,
                 the client opens 2 sessions at launch by default.
             concurrent_raters: The limit on concurrent raters, which Mabyduck enforces on
                 Prolific pools only. Defaults to Mabyduck's maximum. With `autoscale`, leave it
@@ -285,19 +288,27 @@ class Client:
                 launch for an unknown id, or for any exclusion on a filtered Prolific pool.
             cooldown_days: A look-back window in days, up to 3650. Mabyduck also excludes the
                 raters of this project's jobs in that window. Pass 0 or None to turn it off.
-            autoscale: `Autoscale` settings for adding raters as slates pile up.
+            autoscale: `Autoscale` settings for adding sessions as slates pile up.
+            raters: The old name for `sessions`, which still works.
 
         Returns:
             The launched experiment.
 
         Raises:
-            ValueError: You set neither `raters` nor `autoscale`, set both `autoscale` and
-                `concurrent_raters`, or set `raters` above `autoscale.max_sessions`.
+            ValueError: You set neither `sessions` nor `autoscale`, set both `sessions` and
+                `raters`, set both `autoscale` and `concurrent_raters`, or set `sessions` above
+                `autoscale.max_sessions`.
             Error: The API rejected the experiment, or the experiment did not launch within 2
                 minutes, for example because the project is out of credits or over its spending
                 limit. When Mabyduck may still launch and bill the experiment, the client says
                 so in the error message. Check the app before launching again.
         """
+        if raters is not None:
+            if sessions is not None:
+                raise ValueError('Set sessions only; raters is its old name.')
+            warnings.warn('The raters argument is now called sessions.', DeprecationWarning,
+                          stacklevel=2)
+            sessions = raters
         experiment = {'type': type, 'name': name, 'question': question, 'title': title,
                       'introduction': introduction, 'language': language, 'config': config}
         strategy = {'type': 'live', 'shift_minutes': shift_minutes}
@@ -305,21 +316,21 @@ class Client:
             if concurrent_raters is not None:
                 raise ValueError('Autoscaling decides how many raters work at once; leave '
                                  'concurrent_raters unset.')
-            if raters is None:
-                raters = min(LAUNCH_PLACES, autoscale.max_sessions)
-            if raters > autoscale.max_sessions:
-                raise ValueError('raters is more than autoscale.max_sessions.')
+            if sessions is None:
+                sessions = min(LAUNCH_SESSIONS, autoscale.max_sessions)
+            if sessions > autoscale.max_sessions:
+                raise ValueError('sessions is more than autoscale.max_sessions.')
             if autoscale.seconds_per_slate is None:
                 seconds = SECONDS_PER_SLATE.get(type, DEFAULT_SECONDS_PER_SLATE)
                 autoscale = replace(autoscale, seconds_per_slate=seconds)
             # Prolific fixes the limit on concurrent raters at launch, so the client sets it to
             # max_sessions, up to MAX_CONCURRENT_RATERS.
             concurrent_raters = min(autoscale.max_sessions, MAX_CONCURRENT_RATERS)
-        elif raters is None:
-            raise ValueError('Set raters, or use autoscale.')
+        elif sessions is None:
+            raise ValueError('Set sessions, or use autoscale.')
         if concurrent_raters is not None:
             strategy['concurrent_raters'] = concurrent_raters
-        job = {'rater_pool_id': rater_pool, 'num_sessions': raters, 'launch': True,
+        job = {'rater_pool_id': rater_pool, 'num_sessions': sessions, 'launch': True,
                'strategy': strategy, 'hourly_rate_gbp': hourly_rate_gbp,
                'exclude_jobs': list(exclude_jobs) if exclude_jobs is not None else None,
                'cooldown_days': cooldown_days}
@@ -465,7 +476,7 @@ class LiveExperiment:
     """A launched live experiment, for pushing slates and polling for answers.
 
     The client reads answers and uploads slates in background threads until you call `close()`
-    or leave the `with` block. With autoscaling, it also adds raters. Your threads can share an
+    or leave the `with` block. With autoscaling, it also adds sessions. Your threads can share an
     instance.
 
     Attributes:
@@ -496,7 +507,7 @@ class LiveExperiment:
         # Keys of pushed slates. The client removes a slate's key after a failed upload or
         # cancelled future, or once poll() returns its answer.
         self._pending: set[str] = set()
-        self._delivered: set[str] = set()  # Slates with an answer from the feed.
+        self._answered: set[str] = set()  # Slates with an answer from the feed.
         self._unpolled: set[str] = set()  # Answered slates, until poll() returns their answers.
         self._backlog = 0  # Size of the upload backlog, in bytes of encoded files.
         self._answers: list[dict] = []
@@ -516,13 +527,13 @@ class LiveExperiment:
         self._launched = self._clock()
         self._queue_times: deque[float] = deque()  # Arrival times of recent slates in the queue.
         self._shifts: dict[str, _Shift] = {}
-        self._place_times: list[float] = []  # Addition time of each session, oldest first.
+        self._session_times: list[float] = []  # Addition time of each session, oldest first.
         self._last_add: float | None = self._clock()  # Time of the latest request for sessions.
         self._gaps: deque[float] = deque(maxlen=GAP_SAMPLE)
-        self._short = True  # True while raters may hold every queued slate.
-        self._last_short = self._clock()  # The latest time with a queue that short.
+        self._queue_low = True  # True while raters may hold every queued slate.
+        self._last_queue_low = self._clock()  # The latest time the queue was low.
         self._last_answer: float | None = None
-        self._feed_ok = self._clock()  # The time of the answer feed's latest response.
+        self._last_feed_response = self._clock()  # The time of the answer feed's latest response.
         self._staffing: dict = {}
         self._stopped: str | None = None
         self._held: str | None = None  # The latest check's reason for holding off, or None.
@@ -660,7 +671,7 @@ class LiveExperiment:
         return answers
 
     def close(self) -> None:
-        """Stops adding raters, waits for pushed slates to finish uploading, and stops reading
+        """Stops adding sessions, waits for pushed slates to finish uploading, and stops reading
         answers.
 
         Afterwards, `poll()` returns the answers from before the close. You can read later
@@ -672,7 +683,8 @@ class LiveExperiment:
             self._closed.set()
             self._uploaded.notify_all()  # Wakes any blocked push() call, which then raises.
         try:
-            # Waits out any purchase in progress, since _add_places checks _closed under this lock.
+            # Waits out any purchase in progress, since _add_sessions checks _closed under this
+            # lock.
             with self._buying:
                 pass
             # From a done-callback on an upload thread, close() shuts the pool down without
@@ -699,7 +711,7 @@ class LiveExperiment:
         except Exception as e:
             logger.exception('A slate failed to upload: %s', item['meta'])
             with self._lock:
-                if key not in self._delivered:
+                if key not in self._answered:
                     self._pending.discard(key)
             # The original error's traceback holds the slate's files, so the future gets a fresh
             # error.
@@ -708,9 +720,9 @@ class LiveExperiment:
             failure = None
             with self._lock:
                 self._queue_times.append(self._clock())
-                if key in self._pending and key not in self._delivered:
+                if key in self._pending and key not in self._answered:
                     self._queued.add(key)
-                    self._update_short(self._clock())
+                    self._update_queue_low(self._clock())
         finally:
             with self._uploaded:
                 self._backlog -= size
@@ -734,8 +746,8 @@ class LiveExperiment:
                         return
                     if job['status'] == 'aborted':
                         # Raters on shift keep rating queued slates until their shifts end.
-                        shift = job['config']['strategy']['shift_minutes'] * 60
-                        drain_until = started + shift * MAX_SHIFT_FACTOR
+                        shift_seconds = job['config']['strategy']['shift_minutes'] * 60
+                        drain_until = started + shift_seconds * MAX_SHIFT_FACTOR
                 # The server holds this request for up to 20 s when nothing is new.
                 data = self.client.request('GET', self._path + '/live-slates/',
                                            params={'since': self._fetched}, timeout=90)
@@ -743,7 +755,7 @@ class LiveExperiment:
                     now = self._clock()
                     self._ingest(data['results'], now)
                     self._fetched = data['cursor'] or self._fetched
-                    self._feed_ok = now
+                    self._last_feed_response = now
                 # The client checks this after the read, so that its final read starts after the
                 # last shift has ended.
                 if drain_until is not None and started >= drain_until:
@@ -782,16 +794,16 @@ class LiveExperiment:
             extra = answer['meta'].get('extra', {})
             key = extra.pop(META_KEY, None)
             if key is not None:
-                if key in self._delivered:
+                if key in self._answered:
                     # The first upload went through before the client retried it, so the slate
                     # is in the queue twice.
                     logger.info('Skipped a second answer to one slate: %s', extra)
                     continue
-                self._delivered.add(key)
+                self._answered.add(key)
                 self._unpolled.add(key)
             self._queued.discard(key)
             self._answers.append(answer)
-        self._update_short(now)
+        self._update_queue_low(now)
 
     def _measure(self, answer: dict, now: float) -> None:
         """Records the time from the rater's previous answer to this one, if slates were waiting
@@ -808,11 +820,11 @@ class LiveExperiment:
             self._shifts[session] = _Shift(first_seen=now, last_seen=now, last_rated=rated)
             return
         gap = rated - shift.last_rated
-        last_short = now if self._short else self._last_short
+        last_low = now if self._queue_low else self._last_queue_low
         # The client measures gaps within a shift, so it drops a gap if it exceeds a shift plus
         # ACTIVE_SECONDS.
         longest = self._shift_seconds + ACTIVE_SECONDS
-        if 0 < gap <= longest and last_short < shift.last_seen - FEED_DELAY:
+        if 0 < gap <= longest and last_low < shift.last_seen - FEED_DELAY:
             self._gaps.append(gap)
         shift.last_seen = now
         shift.last_rated = max(shift.last_rated, rated)
@@ -831,18 +843,18 @@ class LiveExperiment:
         window = max(ACTIVE_SECONDS, 3 * self._seconds_per_slate())
         return sum(now - shift.last_seen <= window for shift in self._shifts.values())
 
-    def _update_short(self, now: float) -> None:
+    def _update_queue_low(self, now: float) -> None:
         """Notes if raters might have run out of work: with at most SLATES_PER_RATER queued
         slates per active rater, a rater may be waiting for a slate. Call with the lock held.
 
         The client calls this as slates enter the queue and answers arrive.
         """
-        short = len(self._queued) <= SLATES_PER_RATER * self._active(now)
-        if short or self._short:
-            self._last_short = now
-        self._short = short
+        low = len(self._queued) <= SLATES_PER_RATER * self._active(now)
+        if low or self._queue_low:
+            self._last_queue_low = now
+        self._queue_low = low
 
-    def _note_places(self, places: int, now: float) -> None:
+    def _note_sessions(self, num_sessions: int, now: float) -> None:
         """Records an addition time for each new session. Call with the lock held.
 
         The client dates new sessions to this process's latest request for sessions, treating the
@@ -850,7 +862,7 @@ class LiveExperiment:
         for example after a top-up in the app, the client dates them to the current time.
         """
         added = self._last_add if self._last_add is not None else now
-        self._place_times += [added] * (places - len(self._place_times))
+        self._session_times += [added] * (num_sessions - len(self._session_times))
         self._last_add = None
 
     def _lead_seconds(self) -> float:
@@ -862,7 +874,7 @@ class LiveExperiment:
         longer.
         """
         starts = sorted(shift.first_seen - SHIFT_START_SECONDS for shift in self._shifts.values())
-        waits = [start - added for start, added in zip(starts, self._place_times)]
+        waits = [start - added for start, added in zip(starts, self._session_times)]
         waits = waits[-FILL_SAMPLE:]
         lead = statistics.median(waits) if len(waits) >= MIN_FILLS else LEAD_SECONDS
         return min(max(lead, LEAD_SECONDS), self._shift_seconds / 2)
@@ -871,15 +883,16 @@ class LiveExperiment:
               seconds: float) -> str | None:
         """Returns this check's reason for holding off adding sessions, or None. Call with the
         lock held."""
-        if now - self._feed_ok > STALL_SECONDS:
+        if now - self._last_feed_response > STALL_SECONDS:
             return f'the answer feed has not responded for {STALL_SECONDS / 60:.0f} minutes'
         if status == 'paused':
             return 'the experiment is paused'
-        if self._last_answer is None and waiting and now - self._last_short > NO_ANSWER_SECONDS:
+        if (self._last_answer is None and waiting
+                and now - self._last_queue_low > NO_ANSWER_SECONDS):
             return (f'slates have waited {NO_ANSWER_SECONDS / 60:.0f} minutes and no answer has '
                     'arrived; the experiment may be waiting for approval, or no rater qualifies')
         # The client counts quiet time from the later of the last answer and the wait's start.
-        quiet = now - max(self._last_answer or 0.0, self._last_short)
+        quiet = now - max(self._last_answer or 0.0, self._last_queue_low)
         stall_after = max(STALL_SECONDS, 3 * seconds)
         if on_shift and waiting and quiet > stall_after:
             return ('raters are on shift and slates are waiting, but no answer has arrived for '
@@ -895,8 +908,8 @@ class LiveExperiment:
                 logger.exception('Autoscaling check failed; trying again in a minute')
 
     def _scale(self) -> None:
-        """Adds sessions when the experiment has fewer raters, on shift or recruited, than the
-        target for the waiting slates."""
+        """Adds sessions when the unfinished sessions, less shifts about to end, fall short of
+        the target for the waiting slates."""
         settings = self._autoscale
         if self._stopped is not None:
             return
@@ -911,17 +924,17 @@ class LiveExperiment:
         if job['status'] in ('aborted', 'error'):
             self._stop(f"the experiment's status is {job['status']}", self._clock())
             return
-        sessions = self.client.request('GET', f'/experiments/{self.id}/sessions/')
-        if isinstance(sessions, dict):  # In case the endpoint starts paginating.
-            sessions = sessions['results']
+        finished_sessions = self.client.request('GET', f'/experiments/{self.id}/sessions/')
+        if isinstance(finished_sessions, dict):  # In case the endpoint starts paginating.
+            finished_sessions = finished_sessions['results']
         # The endpoint lists only finished shifts, from every job in the experiment.
-        finished = {s['id'] for s in sessions if s['job_id'] == self.job_id}
-        places = job['num_sessions']
+        finished = {s['id'] for s in finished_sessions if s['job_id'] == self.job_id}
+        num_sessions = job['num_sessions']
 
         with self._lock:
             now = self._clock()
             self._shift_seconds = job['config']['strategy']['shift_minutes'] * 60
-            self._note_places(places, now)
+            self._note_sessions(num_sessions, now)
             lead = self._lead_seconds()
             seconds = self._seconds_per_slate()
             active = self._active(now)
@@ -935,7 +948,7 @@ class LiveExperiment:
             leaving = sum(0 < t <= lead for t in left)
             on_shift = sum(t > 0 for t in left)
             # Untaken sessions: unfinished sessions without a shift in the feed yet.
-            untaken = max(0, places - len(finished) - len(left))
+            untaken = max(0, num_sessions - len(finished) - len(left))
             held = self._hold(job['status'], now, waiting, on_shift, seconds)
             while self._queue_times and self._queue_times[0] < now - PUSH_WINDOW:
                 self._queue_times.popleft()
@@ -944,14 +957,15 @@ class LiveExperiment:
         needed = math.ceil(PUSH_RATE_WEIGHT * push_rate * seconds
                            + waiting * seconds / (settings.drain_minutes * 60))
         needed = min(needed, MAX_CONCURRENT_RATERS)
-        # The client counts each unfinished session as a rater on shift or a future rater.
-        have = max(0, places - len(finished) - leaving)
-        if needed > have and places >= settings.max_sessions:
+        # The client counts each unfinished session as a rater on shift or a future rater, except
+        # for shifts about to end.
+        covered = max(0, num_sessions - len(finished) - leaving)
+        if needed > covered and num_sessions >= settings.max_sessions:
             self._stop(f'the experiment has max_sessions ({settings.max_sessions}) sessions', now)
         if self._stopped is not None or held:
             add = 0
         else:
-            add = max(0, min(needed - have, MAX_ADD, settings.max_sessions - places))
+            add = max(0, min(needed - covered, MAX_ADD, settings.max_sessions - num_sessions))
             if MAX_UNTAKEN is not None:
                 add = min(add, max(0, MAX_UNTAKEN - untaken))
         if held and held != self._held:
@@ -959,20 +973,21 @@ class LiveExperiment:
         self._held = held
 
         logger.info('Autoscaling: %d slates waiting × %.1f s each over %g min needs %d raters; '
-                    'have %d (%d sessions, %d finished, %d leaving within %.1f min); adding %d.',
-                    waiting, seconds, settings.drain_minutes, needed, have, places,
-                    len(finished), leaving, lead / 60, add)
+                    '%d unfinished sessions count toward them (%d in all, %d finished, %d ending '
+                    'within %.1f min); adding %d.', waiting, seconds, settings.drain_minutes,
+                    needed, covered, num_sessions, len(finished), leaving, lead / 60, add)
         buy = add and not self._closed.is_set() and not _EXITING.is_set()
-        added = self._add_places(add, now) if buy else 0
+        added = self._add_sessions(add, now) if buy else 0
 
         with self._lock:
             self._staffing = {'time': now, 'waiting': waiting, 'seconds_per_slate': seconds,
-                              'needed': needed, 'have': have, 'sessions': places, 'added': added,
+                              'needed': needed, 'covered': covered, 'sessions': num_sessions,
+                              'added': added,
                               'lead_seconds': lead, 'held': held, 'stopped': self._stopped,
                               'push_rate': push_rate, 'untaken': untaken}
 
     def _stop(self, reason: str, now: float) -> None:
-        """Stops adding raters for good and records the first reason in `staffing` and the
+        """Stops adding sessions for good and records the first reason in `staffing` and the
         log."""
         with self._lock:
             if self._stopped is not None:
@@ -981,7 +996,7 @@ class LiveExperiment:
             self._staffing = {**self._staffing, 'time': now, 'stopped': reason}
         logger.warning('Autoscaling stopped: %s.', reason)
 
-    def _add_places(self, count: int, now: float) -> int:
+    def _add_sessions(self, count: int, now: float) -> int:
         """Fetches a price token from the costs endpoint, then adds sessions at that price.
 
         Args:

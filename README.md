@@ -2,7 +2,8 @@
 
 Python client for Mabyduck live experiments: launch a live experiment, push slates as you
 produce them, and poll for answers, with raters optionally recruited as slates pile up. The
-client is a single module, `mabyduck_live.py`, and its docstring is the usage guide.
+client is a single module, `mabyduck_live.py`. Start from `example.py`, and read the
+docstrings for details.
 
 ## Install
 
@@ -15,8 +16,10 @@ Then copy `mabyduck_live.py` into your project, or run `pip install .` in this f
 Set `MABYDUCK_API_KEY` to your API key and `MABYDUCK_PROJECT` to your project's id, or pass
 them to `Client()`.
 
-`launch_live_experiment` needs the id of a rater pool. List the pools your project can use,
-with their ids, with `mbd.request('GET', '/rater-pools/', params={'scope': 'available'})`.
+`launch_live_experiment` needs the id of a rater pool. To list the pools your project can use,
+with their ids, call:
+
+    mabyduck_live.Client().request('GET', '/rater-pools/', params={'scope': 'available'})
 
 ## Status
 

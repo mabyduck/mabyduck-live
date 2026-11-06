@@ -18,7 +18,7 @@ def queue(experiment, n):
     with experiment._lock:
         experiment._pending.update(keys)
         experiment._queued.update(keys)
-        experiment._update_short(experiment._clock())
+        experiment._update_queue_low(experiment._clock())
     return keys
 
 
@@ -34,11 +34,11 @@ def advance(experiment, clock, t):
     """Moves the clock to t, with the answer feed responding until then."""
     clock.t = t
     with experiment._lock:
-        experiment._feed_ok = t
+        experiment._last_feed_response = t
 
 
 def test_hires_for_the_waiting_slates(make):
-    # 60 slates × 12 s ÷ 5 min = 2.4, so 3 raters; the 2 places from launch leave 1 to buy.
+    # 60 slates × 12 s ÷ 5 min = 2.4, so 3 raters; the 2 sessions from launch leave 1 to buy.
     api, experiment, clock = make()
     queue(experiment, 60)
     experiment._scale()
@@ -48,7 +48,7 @@ def test_hires_for_the_waiting_slates(make):
 
 
 def test_only_uploaded_slates_are_waiting(make):
-    # Uploads that end up failing would otherwise buy raters for an empty queue.
+    # Uploads that end up failing would otherwise buy sessions for an empty queue.
     api, experiment, clock = make()
     api.gate.clear()
     futures = [experiment.push(ml.Slate('https://h/a.wav', 'https://h/b.wav')) for _ in range(60)]
@@ -59,11 +59,11 @@ def test_only_uploaded_slates_are_waiting(make):
         future.result(timeout=5)
     experiment._scale()
     assert experiment.staffing['waiting'] == 60
-    assert api.added == [1]  # 60 slates × 12 s ÷ 5 min = 3 raters, less the 2 places.
+    assert api.added == [1]  # 60 slates × 12 s ÷ 5 min = 3 raters, less the 2 sessions.
 
 
-def test_places_not_yet_taken_count_as_raters(make):
-    api, experiment, clock = make(places=5)
+def test_untaken_sessions_count_as_raters(make):
+    api, experiment, clock = make(sessions=5)
     queue(experiment, 60)
     experiment._scale()
     experiment._scale()
@@ -164,8 +164,8 @@ def test_running_out_of_credits_stops_buying(make):
 
 
 def test_a_refused_purchase_stops_buying(make):
-    # An experiment aborted once every place was taken reports 'closed' or 'complete', not
-    # 'aborted', and the API refuses to add places to it.
+    # An experiment aborted once every session was taken reports 'closed' or 'complete', not
+    # 'aborted', and the API refuses to add sessions to it.
     api, experiment, clock = make()
     api.fail_add = 400
     queue(experiment, 60)
@@ -177,7 +177,7 @@ def test_a_refused_purchase_stops_buying(make):
 
 
 def test_no_limit_on_raters_at_once_below_max_sessions(make, monkeypatch):
-    # 1000 slates × 12 s ÷ 5 min = 40 raters, bought at most 10 a check.
+    # 1000 slates × 12 s ÷ 5 min = 40 raters, whose sessions the client buys at most 10 a check.
     monkeypatch.setattr(ml, 'MAX_UNTAKEN', None)
     api, experiment, clock = make(max_sessions=60)
     queue(experiment, 1000)
@@ -205,22 +205,22 @@ def test_push_rate_term_staffs_steady_pushing(make, monkeypatch):
     assert experiment.staffing['needed'] == 2
 
 
-def test_at_most_10_untaken_places_by_default(make):
+def test_at_most_10_untaken_sessions_by_default(make):
     api, experiment, clock = make()
     queue(experiment, 1000)  # 40 raters needed.
     experiment._scale()
-    assert api.added == [8]  # The 2 launch places are untaken too.
+    assert api.added == [8]  # The 2 launch sessions are untaken too.
 
 
-def test_untaken_places_are_capped(make, monkeypatch):
+def test_untaken_sessions_are_capped(make, monkeypatch):
     monkeypatch.setattr(ml, 'MAX_UNTAKEN', 3)
     api, experiment, clock = make()
     keys = queue(experiment, 300)  # 300 × 12 s ÷ 5 min = 12 raters needed.
     experiment._scale()
-    assert api.added == [1]  # The 2 launch places are untaken, so 1 more fits.
+    assert api.added == [1]  # The 2 launch sessions are untaken, so 1 more fits.
     experiment._scale()
     assert api.added == [1]
-    answer(experiment, keys[0], 's1', T0 + 30)  # A rater takes a place.
+    answer(experiment, keys[0], 's1', T0 + 30)  # A rater takes a session.
     experiment._scale()
     assert api.added == [1, 1]
     assert experiment.staffing['untaken'] == 2  # Counted before this check's purchase.
@@ -230,7 +230,7 @@ def test_stops_at_max_sessions(make):
     api, experiment, clock = make(max_sessions=5)
     queue(experiment, 1000)
     experiment._scale()
-    assert api.added == [3]  # Up to max_sessions places in all.
+    assert api.added == [3]  # Up to max_sessions sessions in all.
     experiment._scale()
     assert api.added == [3]
     assert 'max_sessions' in experiment.staffing['stopped']
@@ -244,10 +244,10 @@ def test_replaces_raters_whose_shift_is_about_to_end(make):
     # s1's 5-minute shift, counted from a minute before its first answer, ends in 30 s.
     advance(experiment, clock, T0 + 210)
     experiment._scale()
-    # 51 waiting, less the 2 slates s1 may hold: 49 × 12 s ÷ 5 min = 2 raters, and only the
-    # place nobody has taken yet counts.
+    # s1 may hold 2 of the 51 queued slates, which leaves 49 waiting: 49 × 12 s ÷ 5 min = 2
+    # raters. s1's shift is about to end, so the untaken launch session is the only one counted.
     assert experiment.staffing['waiting'] == 49
-    assert experiment.staffing['have'] == 1
+    assert experiment.staffing['covered'] == 1
     assert api.added == [1]
 
 
@@ -261,16 +261,16 @@ def test_a_shift_is_taken_to_start_before_its_first_answer(make):
     answer(experiment, keys[1], 's1', T0 + 140, received_at=T0 + 140)
     advance(experiment, clock, T0 + 150)
     experiment._scale()
-    assert experiment.staffing['have'] == 1
+    assert experiment.staffing['covered'] == 1
     assert api.added == [1]
 
 
 def test_replaces_raters_as_early_as_new_ones_took_to_arrive(make):
-    # Three places from launch at T0, whose raters started 4 minutes later and rate a slate every
+    # Three sessions from launch at T0, whose raters started 4 minutes later and rate a slate every
     # 12 s. At T0 + 640 s their 10-minute shifts have 200 s left: longer than the 2-minute
     # default lead, but shorter than the 4 minutes replacements took, so all three are replaced
     # now.
-    api, experiment, clock = make(places=3, shift_minutes=10)
+    api, experiment, clock = make(sessions=3, shift_minutes=10)
     experiment._scale()
     keys = iter(queue(experiment, 159))
     for t in range(300, 625, 12):  # 28 slates each, the last at T0 + 624.
@@ -281,12 +281,12 @@ def test_replaces_raters_as_early_as_new_ones_took_to_arrive(make):
     assert experiment.staffing['lead_seconds'] == 240
     # 75 waiting less the 6 slates raters may hold: 69 × 12 s ÷ 5 min = 3 raters, none staying.
     assert experiment.staffing['waiting'] == 69
-    assert experiment.staffing['have'] == 0
+    assert experiment.staffing['covered'] == 0
     assert api.added == [3]
 
 
-def test_replaces_raters_as_early_as_bought_places_took_to_fill(make):
-    # The launch places fill at once; places bought at t1 fill 200 s later, so 3 of the 5
+def test_replaces_raters_as_early_as_bought_sessions_took_to_fill(make):
+    # The launch sessions fill at once; sessions bought at t1 fill 200 s later, so 3 of the 5
     # waits are 200 s.
     api, experiment, clock = make(shift_minutes=10)
     keys = iter(queue(experiment, 1000))
@@ -294,7 +294,7 @@ def test_replaces_raters_as_early_as_bought_places_took_to_fill(make):
         answer(experiment, next(keys), session, T0 + 60, received_at=T0 + 60)
     t1 = T0 + 120
     advance(experiment, clock, t1)
-    experiment._scale()  # Buys places at t1.
+    experiment._scale()  # Buys sessions at t1.
     assert api.added
     for session in ['s3', 's4', 's5']:
         answer(experiment, next(keys), session, t1 + 260, received_at=t1 + 260)
@@ -306,7 +306,7 @@ def test_replaces_raters_as_early_as_bought_places_took_to_fill(make):
 def test_lead_is_at_most_half_a_shift(make):
     # Raters who took 8 minutes to arrive on 10-minute shifts: replacing them 8 minutes early
     # would count nearly every rater as leaving, so the lead stops at 5 minutes.
-    api, experiment, clock = make(places=3, shift_minutes=10)
+    api, experiment, clock = make(sessions=3, shift_minutes=10)
     experiment._scale()
     keys = queue(experiment, 3)
     for i, session in enumerate(['s1', 's2', 's3']):
@@ -316,12 +316,12 @@ def test_lead_is_at_most_half_a_shift(make):
 
 
 def test_stops_hiring_while_answers_have_stopped(make):
-    api, experiment, clock = make(places=1)
+    api, experiment, clock = make(sessions=1)
     keys = queue(experiment, 31)
     answer(experiment, keys[0], 's1', T0, received_at=T0)
     advance(experiment, clock, T0 + 200)  # s1 is on shift, but nothing rated for 3 minutes.
     experiment._scale()
-    assert experiment.staffing['needed'] > experiment.staffing['have']
+    assert experiment.staffing['needed'] > experiment.staffing['covered']
     assert api.added == []
     assert 'no answer has arrived' in experiment.staffing['held']
 
@@ -347,7 +347,7 @@ def test_slates_pushed_after_an_idle_spell_are_not_a_stall(make):
 def test_hires_again_once_shifts_end_during_a_stall(make):
     # The last rater's shift is over, so silence means nobody is there, not that raters are
     # stuck: keep recruiting.
-    api, experiment, clock = make(places=1)
+    api, experiment, clock = make(sessions=1)
     keys = queue(experiment, 31)
     answer(experiment, keys[0], 's1', T0, received_at=T0)
     api.finished = ['s1']
@@ -358,8 +358,8 @@ def test_hires_again_once_shifts_end_during_a_stall(make):
 
 def test_holds_while_the_answer_feed_is_silent(make):
     # As above, but the feed has not responded since T0: the shifts that ended may have been
-    # rated through, so new raters would be bought blind. The feed's next response lifts the hold.
-    api, experiment, clock = make(places=1)
+    # rated through, so new sessions would be bought blind. The feed's next response lifts the hold.
+    api, experiment, clock = make(sessions=1)
     keys = queue(experiment, 31)
     answer(experiment, keys[0], 's1', T0, received_at=T0)
     api.finished = ['s1']
@@ -388,7 +388,7 @@ def test_holds_while_the_experiment_is_paused(make):
 
 def test_holds_while_no_rater_arrives_until_a_first_answer(make):
     # Nobody has answered 10 minutes after slates began waiting: the experiment may be waiting
-    # for approval, and places bought now would all open at once later.
+    # for approval, and sessions bought now would all open at once later.
     api, experiment, clock = make()
     keys = queue(experiment, 60)
     advance(experiment, clock, T0 + 300)
@@ -402,7 +402,7 @@ def test_holds_while_no_rater_arrives_until_a_first_answer(make):
     answer(experiment, keys[0], 's1', T0 + 665)
     advance(experiment, clock, T0 + 670)
     experiment._scale()
-    # 259 waiting less the 2 slates s1 may hold: 257 × 12 s ÷ 5 min = 11 raters; 3 places.
+    # 259 waiting less the 2 slates s1 may hold: 257 × 12 s ÷ 5 min = 11 raters; 3 sessions.
     assert experiment.staffing['waiting'] == 257
     assert api.added == [1, 8]
 
@@ -415,13 +415,13 @@ def test_late_first_push_is_not_held(make):
     queue(experiment, 60)
     advance(experiment, clock, T0 + 800)
     experiment._scale()
-    assert api.added == [1]  # 60 slates × 12 s ÷ 5 min = 3 raters, less the 2 places.
+    assert api.added == [1]  # 60 slates × 12 s ÷ 5 min = 3 raters, less the 2 sessions.
     assert experiment.staffing['held'] is None
 
 
 def test_stops_when_the_answer_feed_has_failed(make):
     # A dead feed never takes answered slates out of the queue, so the queue would look like it
-    # keeps growing and every check would buy more raters.
+    # keeps growing and every check would buy more sessions.
     api, experiment, clock = make()
     queue(experiment, 60)
     with experiment._lock:
@@ -443,8 +443,8 @@ def test_stops_when_the_experiment_is_aborted(make):
     assert 'aborted' in experiment.staffing['stopped']
 
 
-def test_keeps_buying_once_every_place_is_taken(make):
-    # Pools outside Prolific report 'closed' once every place is taken, which is when more are
+def test_keeps_buying_once_every_session_is_taken(make):
+    # Pools outside Prolific report 'closed' once every session is taken, which is when more are
     # needed.
     api, experiment, clock = make()
     api.status = 'closed'
@@ -460,7 +460,7 @@ def test_time_per_slate_pools_raters_by_slate(make):
     api, experiment, clock = make()
     keys = iter(queue(experiment, 500))
     with experiment._lock:
-        experiment._last_short = T0 - 1000
+        experiment._last_queue_low = T0 - 1000
     fast = [(t, 'fast') for t in range(18, 181, 6)]
     slow = [(t, 'slow') for t in range(18, 181, 18)]
     for t, session in sorted(fast + slow):
@@ -487,7 +487,7 @@ def test_measured_times_take_over_from_the_starting_guess_gradually(make):
     api, experiment, clock = make(seconds_per_slate=30)
     keys = iter(queue(experiment, 100))
     with experiment._lock:
-        experiment._last_short = T0 - 1000
+        experiment._last_queue_low = T0 - 1000
     answer(experiment, next(keys), 's1', T0 + 18)
     with experiment._lock:
         assert experiment._seconds_per_slate() == 30  # One answer measures no gap yet.
