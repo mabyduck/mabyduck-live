@@ -29,7 +29,7 @@ def make(api):
         api.places = places
         api.shift_minutes = shift_minutes
         # Built directly, so the experiment type's default never applies; 12 s is pairwise_image's.
-        autoscale = ml.Autoscale(**{'max_raters': 100, 'seconds_per_slate': 12, **settings})
+        autoscale = ml.Autoscale(**{'max_sessions': 100, 'seconds_per_slate': 12, **settings})
         experiment = ml.LiveExperiment(api, 'x1', 'j1', autoscale=autoscale,
                                        shift_minutes=shift_minutes)
         made.append(experiment)

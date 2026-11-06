@@ -269,7 +269,7 @@ def test_a_bad_answer_time_keeps_the_feed_and_other_failures_raise_error(make, m
 
 
 def test_close_stops_the_threads_and_refuses_pushes(api):
-    autoscale = ml.Autoscale(max_raters=10, seconds_per_slate=12)  # Launching would set it.
+    autoscale = ml.Autoscale(max_sessions=10, seconds_per_slate=12)  # Launching would set it.
     experiment = ml.LiveExperiment(api, 'x1', 'j1', autoscale=autoscale, shift_minutes=5)
     experiment.push(urls()).result(timeout=5)
     experiment.close()

@@ -176,10 +176,10 @@ def test_a_refused_purchase_stops_buying(make):
     assert 'refused' in experiment.staffing['stopped']
 
 
-def test_no_limit_on_raters_at_once_below_max_raters(make, monkeypatch):
+def test_no_limit_on_raters_at_once_below_max_sessions(make, monkeypatch):
     # 1000 slates × 12 s ÷ 5 min = 40 raters, bought at most 10 a check.
     monkeypatch.setattr(ml, 'MAX_UNTAKEN', None)
-    api, experiment, clock = make(max_raters=60)
+    api, experiment, clock = make(max_sessions=60)
     queue(experiment, 1000)
     experiment._scale()
     assert experiment.staffing['needed'] == 40
@@ -226,14 +226,14 @@ def test_untaken_places_are_capped(make, monkeypatch):
     assert experiment.staffing['untaken'] == 2  # Counted before this check's purchase.
 
 
-def test_stops_at_max_raters(make):
-    api, experiment, clock = make(max_raters=5)
+def test_stops_at_max_sessions(make):
+    api, experiment, clock = make(max_sessions=5)
     queue(experiment, 1000)
     experiment._scale()
-    assert api.added == [3]  # Up to max_raters places in all.
+    assert api.added == [3]  # Up to max_sessions places in all.
     experiment._scale()
     assert api.added == [3]
-    assert 'max_raters' in experiment.staffing['stopped']
+    assert 'max_sessions' in experiment.staffing['stopped']
 
 
 def test_replaces_raters_whose_shift_is_about_to_end(make):

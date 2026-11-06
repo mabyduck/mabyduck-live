@@ -1,10 +1,10 @@
 """A client for Mabyduck live experiments.
 
-With `autoscale`, the client adds paid places for raters as unrated slates pile up.
+With `autoscale`, the client adds paid sessions for raters as unrated slates pile up.
 Start from example.py, a working script.
 
 When you are done, abort the experiment in the app at `experiment.url`. Mabyduck then refunds
-the untaken places. Until then, it keeps filling them with raters, even when no slates are left
+the untaken sessions. Until then, it keeps filling them with raters, even when no slates are left
 to rate.
 """
 
@@ -64,11 +64,11 @@ MAX_SHIFT_FACTOR = 1.5
 # Autoscaling settings, described under `Autoscale`.
 # Seconds between staffing checks.
 SCALE_INTERVAL = 60.0
-# The client opens this many places at an autoscaled launch, so Mabyduck recruits at once.
+# The client opens this many sessions at an autoscaled launch, so Mabyduck recruits at once.
 LAUNCH_PLACES = 2
 # The client's limit on concurrent raters for an autoscaled experiment.
 MAX_CONCURRENT_RATERS = 100
-# The client's limit on new places per check.
+# The client's limit on new sessions per check.
 MAX_ADD = 10
 # The client counts each active rater as holding this many slates: the current one and the next.
 SLATES_PER_RATER = 2
@@ -101,12 +101,12 @@ MIN_FILLS = 3
 # The API reports a shift's start only after the shift ends, so the client assumes a start this
 # many seconds before the shift's first answer.
 SHIFT_START_SECONDS = 60.0
-# The client holds off adding places when:
+# The client holds off adding sessions when:
 #   1. raters on shift leave waiting slates unanswered for this many seconds, or three slates'
 #      time if longer
 #   2. the feed gives no response for this many seconds
 STALL_SECONDS = 180.0
-# The client holds off adding places when slates have waited this many seconds without a first
+# The client holds off adding sessions when slates have waited this many seconds without a first
 # answer, for example while Mabyduck waits for approval to recruit.
 NO_ANSWER_SECONDS = 600.0
 # PUSH_RATE_WEIGHT is experimental and off by default. With a positive weight, the client adds
@@ -114,9 +114,9 @@ NO_ANSWER_SECONDS = 600.0
 #     PUSH_RATE_WEIGHT x queue arrivals/s over the last PUSH_WINDOW s x seconds per slate
 PUSH_RATE_WEIGHT = 0.0
 PUSH_WINDOW = 300.0
-# The client's limit on untaken places, or None for no limit.
+# The client's limit on untaken sessions, or None for no limit.
 MAX_UNTAKEN: int | None = 10
-# Set when the main thread finishes, so the client stops adding places even without close().
+# Set when the main thread finishes, so the client stops adding sessions even without close().
 _EXITING = threading.Event()
 threading._register_atexit(_EXITING.set)
 
@@ -179,29 +179,29 @@ class Autoscale:
 
         target raters = waiting slates x seconds per slate / (drain_minutes x 60)
 
-    When the experiment has fewer raters than the target, the client adds places for the
+    When the experiment has fewer raters than the target, the client adds sessions for the
     difference. It caps:
 
     - the target at 100 raters
-    - new places at 10 per check
-    - untaken places at 10
+    - new sessions at 10 per check
+    - untaken sessions at 10
 
-    After a sudden backlog, the client adds places over several checks. For `'pairwise_audio'`
+    After a sudden backlog, the client adds sessions over several checks. For `'pairwise_audio'`
     at the defaults, the target comes to a rater per 10 waiting slates. Use shifts of about 10
     minutes, since a new rater takes a few minutes to arrive.
 
     In Mabyduck's tests on 4 November 2026, a script pushed 20 audio slates a minute for 30
-    minutes, with 10-minute shifts. Each of those experiments ended with 31 to 33 places, at
-    about EUR 4 a place. The client logs each check and each purchase, with its price, at INFO
+    minutes, with 10-minute shifts. Each of those experiments ended with 31 to 33 sessions, at
+    about EUR 4 a session. The client logs each check and each purchase, with its price, at INFO
     level.
 
-    The client stops adding places once the experiment has `max_raters` places, or once the
+    The client stops adding sessions once the experiment has `max_sessions` sessions, or once the
     project runs out of credits or hits its spending limit.
 
     Attributes:
-        max_raters: The client's limit on places over the whole run, including the places from
-            launch (2 by default). Since each place is a paid shift, you pay at most
-            `max_raters` x the price of a place.
+        max_sessions: The client's limit on sessions over the whole run, including the 2 from
+            launch. Each session is a paid shift for a rater, so you pay at most `max_sessions` x
+            the price of a session. The client decides how many raters work at once, up to 100.
         drain_minutes: The target time, in minutes, for raters to work through the waiting
             slates. Defaults to 5. With a lower value, the client recruits more raters sooner.
             With a higher value, you pay for less idle time.
@@ -210,13 +210,13 @@ class Autoscale:
             `'pairwise_audio'`, or 20 s for types without one.
     """
 
-    max_raters: int
+    max_sessions: int
     drain_minutes: float = 5.0
     seconds_per_slate: float | None = None
 
     def __post_init__(self):
-        if self.max_raters < 1:
-            raise ValueError('max_raters must be at least 1.')
+        if self.max_sessions < 1:
+            raise ValueError('max_sessions must be at least 1.')
         if self.drain_minutes <= 0 or (self.seconds_per_slate is not None
                                        and self.seconds_per_slate <= 0):
             raise ValueError('drain_minutes and seconds_per_slate must be positive.')
@@ -268,8 +268,8 @@ class Client:
                 project's pools, call
                 `request('GET', '/rater-pools/', params={'scope': 'available'})`.
             shift_minutes: The length in minutes of each rater's paid shift, at most 30.
-            raters: The number of places, each a paid shift for a rater. With `autoscale`,
-                the client opens 2 places at launch by default.
+            raters: The number of sessions, each a paid shift for a rater. With `autoscale`,
+                the client opens 2 sessions at launch by default.
             concurrent_raters: The limit on concurrent raters, which Mabyduck enforces on
                 Prolific pools only. Defaults to Mabyduck's maximum. With `autoscale`, leave it
                 unset.
@@ -292,7 +292,7 @@ class Client:
 
         Raises:
             ValueError: You set neither `raters` nor `autoscale`, set both `autoscale` and
-                `concurrent_raters`, or set `raters` above `autoscale.max_raters`.
+                `concurrent_raters`, or set `raters` above `autoscale.max_sessions`.
             Error: The API rejected the experiment, or the experiment did not launch within 2
                 minutes, for example because the project is out of credits or over its spending
                 limit. When Mabyduck may still launch and bill the experiment, the client says
@@ -306,15 +306,15 @@ class Client:
                 raise ValueError('Autoscaling decides how many raters work at once; leave '
                                  'concurrent_raters unset.')
             if raters is None:
-                raters = min(LAUNCH_PLACES, autoscale.max_raters)
-            if raters > autoscale.max_raters:
-                raise ValueError('raters is more than autoscale.max_raters.')
+                raters = min(LAUNCH_PLACES, autoscale.max_sessions)
+            if raters > autoscale.max_sessions:
+                raise ValueError('raters is more than autoscale.max_sessions.')
             if autoscale.seconds_per_slate is None:
                 seconds = SECONDS_PER_SLATE.get(type, DEFAULT_SECONDS_PER_SLATE)
                 autoscale = replace(autoscale, seconds_per_slate=seconds)
             # Prolific fixes the limit on concurrent raters at launch, so the client sets it to
-            # max_raters, up to MAX_CONCURRENT_RATERS.
-            concurrent_raters = min(autoscale.max_raters, MAX_CONCURRENT_RATERS)
+            # max_sessions, up to MAX_CONCURRENT_RATERS.
+            concurrent_raters = min(autoscale.max_sessions, MAX_CONCURRENT_RATERS)
         elif raters is None:
             raise ValueError('Set raters, or use autoscale.')
         if concurrent_raters is not None:
@@ -376,7 +376,7 @@ class Client:
         The client resends rate-limited requests (HTTP 429) for every method, up to 30 times in
         a row before it raises `Error` with status 429. After dropped connections, timeouts and
         server errors, it resends up to `retries` times, with backoff. The API repeats the action
-        of a resent POST, such as adding places, so by default the client sends a POST once.
+        of a resent POST, such as adding sessions, so by default the client sends a POST once.
 
         Args:
             method: The HTTP method.
@@ -516,8 +516,8 @@ class LiveExperiment:
         self._launched = self._clock()
         self._queue_times: deque[float] = deque()  # Arrival times of recent slates in the queue.
         self._shifts: dict[str, _Shift] = {}
-        self._place_times: list[float] = []  # Addition time of each place, oldest first.
-        self._last_add: float | None = self._clock()  # The time of the latest request for places.
+        self._place_times: list[float] = []  # Addition time of each session, oldest first.
+        self._last_add: float | None = self._clock()  # Time of the latest request for sessions.
         self._gaps: deque[float] = deque(maxlen=GAP_SAMPLE)
         self._short = True  # True while raters may hold every queued slate.
         self._last_short = self._clock()  # The latest time with a queue that short.
@@ -551,9 +551,9 @@ class LiveExperiment:
 
         - `waiting`: queued slates without a rater holding them.
         - `needed`: the target number of raters.
-        - `places`: the places before this check.
-        - `added`: new places from this check, or 0 after a failed purchase.
-        - `held`: this check's reason for holding off adding places, or None.
+        - `sessions`: the sessions before this check.
+        - `added`: new sessions from this check, or 0 after a failed purchase.
+        - `held`: this check's reason for holding off adding sessions, or None.
         - `stopped`: the reason for stopping autoscaling for good, or None.
         """
         with self._lock:
@@ -666,7 +666,7 @@ class LiveExperiment:
         Afterwards, `poll()` returns the answers from before the close. You can read later
         answers with `Client.live_experiment(id, since=cursor)`. Raters on shift keep rating
         until their shifts end. Once you abort the experiment in the app at `url`, Mabyduck stops
-        filling untaken places and refunds them.
+        filling untaken sessions and refunds them.
         """
         with self._uploaded:
             self._closed.set()
@@ -843,10 +843,10 @@ class LiveExperiment:
         self._short = short
 
     def _note_places(self, places: int, now: float) -> None:
-        """Records an addition time for each new place. Call with the lock held.
+        """Records an addition time for each new session. Call with the lock held.
 
-        The client dates new places to this process's latest request for places, treating the
-        launch as the first request. When places appear without a request since the last check,
+        The client dates new sessions to this process's latest request for sessions, treating the
+        launch as the first request. When sessions appear without a request since the last check,
         for example after a top-up in the app, the client dates them to the current time.
         """
         added = self._last_add if self._last_add is not None else now
@@ -857,8 +857,8 @@ class LiveExperiment:
         """Returns the lead time for replacing a rater before their shift ends. Call with the
         lock held.
 
-        The client matches the shifts to the places in time order and takes the median wait
-        across the pairs. When a rater takes a place and never answers, the later waits come out
+        The client matches the shifts to the sessions in time order and takes the median wait
+        across the pairs. When a rater takes a session and never answers, the later waits come out
         longer.
         """
         starts = sorted(shift.first_seen - SHIFT_START_SECONDS for shift in self._shifts.values())
@@ -869,7 +869,7 @@ class LiveExperiment:
 
     def _hold(self, status: str, now: float, waiting: int, on_shift: int,
               seconds: float) -> str | None:
-        """Returns this check's reason for holding off adding places, or None. Call with the
+        """Returns this check's reason for holding off adding sessions, or None. Call with the
         lock held."""
         if now - self._feed_ok > STALL_SECONDS:
             return f'the answer feed has not responded for {STALL_SECONDS / 60:.0f} minutes'
@@ -895,7 +895,7 @@ class LiveExperiment:
                 logger.exception('Autoscaling check failed; trying again in a minute')
 
     def _scale(self) -> None:
-        """Adds places when the experiment has fewer raters, on shift or recruited, than the
+        """Adds sessions when the experiment has fewer raters, on shift or recruited, than the
         target for the waiting slates."""
         settings = self._autoscale
         if self._stopped is not None:
@@ -929,12 +929,12 @@ class LiveExperiment:
             # SLATES_PER_RATER of them.
             waiting = max(0, len(self._queued) - SLATES_PER_RATER * active)
             # Seconds until each unfinished shift ends. The client expects a rater past their
-            # shift to finish soon, or Mabyduck to offer the place again.
+            # shift to finish soon, or Mabyduck to offer the session again.
             left = [shift.end(self._shift_seconds) - now
                     for session, shift in self._shifts.items() if session not in finished]
             leaving = sum(0 < t <= lead for t in left)
             on_shift = sum(t > 0 for t in left)
-            # Untaken places: unfinished places without a shift in the feed yet.
+            # Untaken sessions: unfinished sessions without a shift in the feed yet.
             untaken = max(0, places - len(finished) - len(left))
             held = self._hold(job['status'], now, waiting, on_shift, seconds)
             while self._queue_times and self._queue_times[0] < now - PUSH_WINDOW:
@@ -944,14 +944,14 @@ class LiveExperiment:
         needed = math.ceil(PUSH_RATE_WEIGHT * push_rate * seconds
                            + waiting * seconds / (settings.drain_minutes * 60))
         needed = min(needed, MAX_CONCURRENT_RATERS)
-        # The client counts each unfinished place as a rater on shift or a future rater.
+        # The client counts each unfinished session as a rater on shift or a future rater.
         have = max(0, places - len(finished) - leaving)
-        if needed > have and places >= settings.max_raters:
-            self._stop(f'the experiment has max_raters ({settings.max_raters}) places', now)
+        if needed > have and places >= settings.max_sessions:
+            self._stop(f'the experiment has max_sessions ({settings.max_sessions}) sessions', now)
         if self._stopped is not None or held:
             add = 0
         else:
-            add = max(0, min(needed - have, MAX_ADD, settings.max_raters - places))
+            add = max(0, min(needed - have, MAX_ADD, settings.max_sessions - places))
             if MAX_UNTAKEN is not None:
                 add = min(add, max(0, MAX_UNTAKEN - untaken))
         if held and held != self._held:
@@ -959,7 +959,7 @@ class LiveExperiment:
         self._held = held
 
         logger.info('Autoscaling: %d slates waiting × %.1f s each over %g min needs %d raters; '
-                    'have %d (%d places, %d finished, %d leaving within %.1f min); adding %d.',
+                    'have %d (%d sessions, %d finished, %d leaving within %.1f min); adding %d.',
                     waiting, seconds, settings.drain_minutes, needed, have, places,
                     len(finished), leaving, lead / 60, add)
         buy = add and not self._closed.is_set() and not _EXITING.is_set()
@@ -967,7 +967,7 @@ class LiveExperiment:
 
         with self._lock:
             self._staffing = {'time': now, 'waiting': waiting, 'seconds_per_slate': seconds,
-                              'needed': needed, 'have': have, 'places': places, 'added': added,
+                              'needed': needed, 'have': have, 'sessions': places, 'added': added,
                               'lead_seconds': lead, 'held': held, 'stopped': self._stopped,
                               'push_rate': push_rate, 'untaken': untaken}
 
@@ -982,14 +982,14 @@ class LiveExperiment:
         logger.warning('Autoscaling stopped: %s.', reason)
 
     def _add_places(self, count: int, now: float) -> int:
-        """Fetches a price token from the costs endpoint, then adds places at that price.
+        """Fetches a price token from the costs endpoint, then adds sessions at that price.
 
         Args:
-            count: The purchase size, in places.
+            count: The purchase size, in sessions.
             now: The time of this check.
 
         Returns:
-            The number of new places: `count` after a successful purchase, or 0 after a failed
+            The number of new sessions: `count` after a successful purchase, or 0 after a failed
             or unsent one.
         """
         try:
@@ -1001,20 +1001,20 @@ class LiveExperiment:
                 with self._lock:
                     self._last_add = self._clock()
                 # The client retries this request only on a rate limit, since Mabyduck adds and
-                # charges for the places twice if the client resends it after a lost response.
+                # charges for the sessions twice if the client resends it after a lost response.
                 self.client.request('POST', self._path + '/add-sessions/', retries=0,
                                     body={'num_sessions': count, 'token': costs['token']})
         except Error as e:
             if e.status == 402:
                 self._stop('the project is out of credits or over its spending limit, buying '
-                           f'{count} places ({e})', now)
+                           f'{count} sessions ({e})', now)
             elif e.status == 400:
                 # The API refuses for good after an abort, or once the experiment hits a limit.
-                self._stop(f'the API refused to add places ({e})', now)
+                self._stop(f'the API refused to add sessions ({e})', now)
             else:
-                logger.warning('Autoscaling could not add %d places: %s', count, e)
+                logger.warning('Autoscaling could not add %d sessions: %s', count, e)
             return 0
-        logger.info('Autoscaling added %d places at %s %s each.', count,
+        logger.info('Autoscaling added %d sessions at %s %s each.', count,
                     costs.get('cost_per_additional_session'), costs.get('currency'))
         return count
 

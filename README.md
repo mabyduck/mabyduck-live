@@ -25,8 +25,8 @@ runs.
 
 - Expect 1 to 7 minutes before the first rater starts.
 - Once raters are working, slates are rated in about `drain_minutes`.
-- `max_raters` is your spending limit: every place is a paid shift.
-- When you are done, abort the experiment in the app (`experiment.url`); otherwise places
+- `max_sessions` is your spending limit: every session is a paid shift.
+- When you are done, abort the experiment in the app (`experiment.url`); otherwise sessions
   bought late still fill, and their raters are paid.
 - An experiment's settings, including its autoscaling, are fixed at launch.
 

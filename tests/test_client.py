@@ -101,8 +101,8 @@ def test_a_launch_whose_response_was_lost_warns_it_may_exist(client, transport, 
 def test_launch_with_autoscale_opens_two_places_and_allows_the_budget_at_once(api):
     with api.launch_live_experiment(
             'pairwise_audio', name='n', question='q', rater_pool='p', shift_minutes=5,
-            autoscale=ml.Autoscale(max_raters=50)) as experiment:
-        assert experiment._autoscale.max_raters == 50
+            autoscale=ml.Autoscale(max_sessions=50)) as experiment:
+        assert experiment._autoscale.max_sessions == 50
     assert api.created['job']['num_sessions'] == 2
     assert api.created['job']['strategy'] == {'type': 'live', 'shift_minutes': 5,
                                               'concurrent_raters': 50}
@@ -111,7 +111,7 @@ def test_launch_with_autoscale_opens_two_places_and_allows_the_budget_at_once(ap
     assert None not in api.created['experiment'].values()
     with api.launch_live_experiment(
             'pairwise_audio', name='n', question='q', rater_pool='p', shift_minutes=5,
-            autoscale=ml.Autoscale(max_raters=500)):
+            autoscale=ml.Autoscale(max_sessions=500)):
         pass
     assert api.created['job']['strategy']['concurrent_raters'] == 100
 
@@ -121,13 +121,13 @@ def test_launch_assumes_the_experiment_type_s_time_per_slate_unless_given(api):
     cases = [('pairwise_audio', None, 30), ('mushra', None, 79),
              ('inpainting_image', None, 20), ('pairwise_audio', 45, 45)]
     for kind, given, expected in cases:
-        autoscale = ml.Autoscale(max_raters=10, seconds_per_slate=given)
+        autoscale = ml.Autoscale(max_sessions=10, seconds_per_slate=given)
         with api.launch_live_experiment(kind, autoscale=autoscale, **common) as experiment:
             assert experiment._autoscale.seconds_per_slate == expected
 
 
 def test_launch_rejects_conflicting_settings(api):
-    autoscale = ml.Autoscale(max_raters=10)
+    autoscale = ml.Autoscale(max_sessions=10)
     common = dict(name='n', question='q', rater_pool='p', shift_minutes=5)
     with pytest.raises(ValueError):
         api.launch_live_experiment('pairwise_audio', concurrent_raters=5, autoscale=autoscale,
@@ -137,9 +137,9 @@ def test_launch_rejects_conflicting_settings(api):
     with pytest.raises(ValueError):
         api.launch_live_experiment('pairwise_audio', **common)  # No raters, no autoscale.
     with pytest.raises(ValueError):
-        ml.Autoscale(max_raters=10, drain_minutes=0)
+        ml.Autoscale(max_sessions=10, drain_minutes=0)
     with pytest.raises(ValueError):
-        ml.Autoscale(max_raters=10, seconds_per_slate=0)
+        ml.Autoscale(max_sessions=10, seconds_per_slate=0)
 
 
 def test_paths_are_uploaded_and_urls_pass_through(tmp_path):
