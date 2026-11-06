@@ -12,7 +12,6 @@ import mabyduck_live as mabyduck
 experiment = mabyduck.Client().launch_live_experiment(
     'pairwise_audio', name='Autoscaling example', question='Which audio clip do you prefer?',
     rater_pool='POOL_ID',  # The audio rater pool from your current live experiments.
-    session_minutes=10,
     autoscale=mabyduck.Autoscale(max_sessions=20),  # You pay for at most 20 sessions.
 )
 print('When you are done, abort the experiment here to refund untaken sessions:', experiment.url)

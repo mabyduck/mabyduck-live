@@ -245,7 +245,7 @@ class Client:
         self._http.headers['Authorization'] = f'Api-Key {self.api_key}'
 
     def launch_live_experiment(self, type: str, *, name: str, question: str, rater_pool: str,
-                               session_minutes: float, sessions: int | None = None,
+                               session_minutes: float = 10, sessions: int | None = None,
                                concurrent_raters: int | None = None, title: str | None = None,
                                introduction: str | None = None, language: str | None = None,
                                config: dict | None = None, hourly_rate_gbp: float | None = None,
@@ -263,8 +263,8 @@ class Client:
             rater_pool: Mabyduck recruits raters from the pool with this id. To list the
                 project's pools, call
                 `request('GET', '/rater-pools/', params={'scope': 'available'})`.
-            session_minutes: The length of each session in minutes, at most 30. Mabyduck pays
-                each rater for a full session.
+            session_minutes: The length of each session in minutes, at most 30. Defaults to 10.
+                Mabyduck pays each rater for a full session.
             sessions: The number of paid sessions to open at launch. With `autoscale`, the
                 client opens 2 by default and adds more later, up to `autoscale.max_sessions`.
             concurrent_raters: The limit on concurrent raters, which Mabyduck enforces on
