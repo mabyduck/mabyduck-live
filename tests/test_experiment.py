@@ -32,6 +32,17 @@ def test_push_sends_each_slate_alone_with_its_files_inline(api, experiment, tmp_
     assert set(slate['meta']) == {'n', ml.META_KEY}
 
 
+def test_push_sends_a_slate_group_only_when_set(api, experiment):
+    experiment.push(ml.Slate('https://h/a.wav', 'https://h/b.wav', group=0)).result(timeout=5)
+    experiment.push(urls(1)).result(timeout=5)
+    slates = [body['slates'][0] for body in api.queued]
+    assert [slate.get('group') for slate in slates] == [0, None]
+    assert 'group' not in slates[1]
+    for bad in (-1, 2**31, 1.5, '3'):
+        with pytest.raises(ValueError):
+            ml.Slate('https://h/a.wav', 'https://h/b.wav', group=bad)
+
+
 def test_push_takes_one_slate_or_several(api, experiment):
     one = experiment.push(urls(0))
     assert one.result(timeout=5) is None

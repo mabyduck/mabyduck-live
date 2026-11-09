@@ -31,7 +31,7 @@ from urllib.parse import urlparse
 
 import requests
 
-__version__ = '0.3.0'
+__version__ = '0.3.1'
 __all__ = ['Autoscale', 'Client', 'Error', 'LiveExperiment', 'Slate']
 
 logger = logging.getLogger(__name__)
@@ -147,21 +147,31 @@ class Slate:
             `{'question': ..., 'description': ...}`, or the URL of a config file.
         meta: Plain JSON data. You get it back with the answer, under `meta['extra']`. Keep
             model and condition names out of it, since raters' browsers receive it too.
+        group: A rater group number, from 0 to 2**31 - 1. After a rater gets their first
+            slate with a group, Mabyduck gives them only slates of that group or slates without
+            a group, for the rest of the experiment.
 
     Raises:
-        ValueError: Two stimuli have the same file name, minus the extension.
+        ValueError: Two stimuli have the same file name, minus the extension, or `group` is
+            not an integer from 0 to 2**31 - 1.
     """
 
     def __init__(self, *stimuli: str | os.PathLike, reference: str | os.PathLike | None = None,
-                 config: dict | str | None = None, meta: dict | None = None):
+                 config: dict | str | None = None, meta: dict | None = None,
+                 group: int | None = None):
         names = [_name(stimulus) for stimulus in stimuli]
         if len(set(names)) != len(names):
             raise ValueError('The stimuli on a slate need different file names, since each '
                              f'name, without its extension, labels its ratings: {names}')
+        # The client checks the group here, since the API would refuse it only in the
+        # background upload.
+        if group is not None and not (isinstance(group, int) and 0 <= group < 2**31):
+            raise ValueError(f'group must be an integer from 0 to 2**31 - 1, not {group!r}.')
         self.stimuli = stimuli
         self.reference = reference
         self.config = config
         self.meta = meta or {}
+        self.group = group
 
 
 @dataclass(frozen=True)
@@ -596,6 +606,8 @@ class LiveExperiment:
             item['reference'] = _upload(slate.reference)
         if copied['config'] is not None:
             item['config'] = copied['config']
+        if slate.group is not None:
+            item['group'] = slate.group
         files = [*item['stimuli'], item.get('reference')]
         size = sum(len(file['data']) for file in files if isinstance(file, dict))
         with self._uploaded:
