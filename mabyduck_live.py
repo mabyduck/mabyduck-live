@@ -3,9 +3,8 @@
 With `autoscale`, the client adds paid sessions for raters as unrated slates pile up.
 Start from example.py, a working script.
 
-When you are done, abort the experiment in the app at `experiment.url`. Mabyduck then refunds
-the untaken sessions. Until then, it keeps filling them with raters, even when no slates are left
-to rate.
+When you are done, call `experiment.abort()`. Mabyduck then refunds the untaken sessions. Until
+then, it keeps filling them with raters, even when no slates are left to rate.
 """
 
 from __future__ import annotations
@@ -31,7 +30,7 @@ from urllib.parse import urlparse
 
 import requests
 
-__version__ = '0.3.1'
+__version__ = '0.3.2'
 __all__ = ['Autoscale', 'Client', 'Error', 'LiveExperiment', 'Slate']
 
 logger = logging.getLogger(__name__)
@@ -652,8 +651,8 @@ class LiveExperiment:
 
         Afterwards, `poll()` returns the answers from before the close. You can read later
         answers with `Client.live_experiment(id, since=cursor)`. Raters mid-session keep rating
-        until their sessions end. Once you abort the experiment in the app at `url`, Mabyduck stops
-        filling untaken sessions and refunds them.
+        until their sessions end. Mabyduck keeps filling untaken sessions until you call
+        `abort()`, which also works after a close.
         """
         with self._uploaded:
             self._closed.set()
@@ -668,6 +667,22 @@ class LiveExperiment:
             self._uploads.shutdown(wait=False, cancel_futures=True)
             raise
         # The feed thread exits once its current request returns.
+
+    def abort(self) -> None:
+        """Aborts the experiment for good and stops adding sessions.
+
+        Mabyduck stops filling untaken sessions and refunds them. Raters mid-session keep rating
+        queued slates until their sessions end. `poll()` returns their answers for another 1.5
+        session lengths, then raises `Error`.
+
+        Raises:
+            Error: The abort request failed, so the experiment may still be running. Call
+                `abort()` again, or abort the experiment in the app at `url`.
+        """
+        if self._autoscale is not None:
+            self._stop('abort() was called', self._clock())
+        # The client resends a failed abort, since Mabyduck refunds an aborted experiment once.
+        self.client.request('POST', self._path + '/abort/', retries=6)
 
     def __enter__(self) -> LiveExperiment:
         return self

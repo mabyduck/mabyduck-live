@@ -213,6 +213,23 @@ def test_poll_raises_once_the_experiment_is_aborted(api, monkeypatch):
             experiment.poll()
 
 
+def test_poll_keeps_answers_after_abort_then_raises(api, monkeypatch):
+    # The feed thread may be mid-request when abort() runs, so two replies are scripted: the
+    # first ends that request, and the second follows the status check that finds the abort.
+    monkeypatch.setattr(ml, 'FEED_INTERVAL', 0)
+    monkeypatch.setattr(ml, 'STATUS_INTERVAL', 0)
+    with ml.LiveExperiment(api, 'x1', 'j1', session_minutes=0) as experiment:
+        experiment.abort()
+        assert api.aborts == 1
+        api.feed = [{'results': [{'meta': {'extra': {'n': n}}}], 'cursor': f'c{n}'}
+                    for n in range(2)]
+        wait_for(lambda: experiment._error is not None)
+        assert experiment.staffing == {}
+        assert experiment.poll()
+        with pytest.raises(ml.Error, match='aborted'):
+            experiment.poll()
+
+
 def test_poll_raises_once_the_experiment_is_in_error(api, monkeypatch):
     monkeypatch.setattr(ml, 'STATUS_INTERVAL', 0)
     api.status = 'error'

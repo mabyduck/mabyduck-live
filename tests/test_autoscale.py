@@ -427,6 +427,16 @@ def test_stops_when_the_experiment_is_aborted(make):
     assert 'aborted' in experiment.staffing['stopped']
 
 
+def test_abort_aborts_the_job_and_stops_adding_sessions(make):
+    api, experiment, clock = make()
+    queue(experiment, 200)
+    experiment.abort()
+    experiment._scale()
+    assert api.aborts == 1
+    assert api.added == []
+    assert 'abort()' in experiment.staffing['stopped']
+
+
 def test_keeps_buying_once_every_session_is_taken(make):
     # Pools outside Prolific report 'closed' once every session is taken, which is when more are
     # needed.

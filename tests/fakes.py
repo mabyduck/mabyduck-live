@@ -27,6 +27,7 @@ class FakeAPI(ml.Client):
         self.finished: list[str] = []
         self.added: list[int] = []
         self.fail_add: int | str | None = None
+        self.aborts = 0  # Abort requests received.
         self.created: dict | None = None
         self.feed: list = []
         self.since: list = []  # The cursor each scripted feed request sent.
@@ -90,6 +91,11 @@ class FakeAPI(ml.Client):
             if self.fail_add == 'lost':
                 raise ml.Error('connection reset after the server took the request')
             return {'num_sessions': self.num_sessions}
+        if path == '/experiments/x1/jobs/j1/abort/':
+            assert method == 'POST'
+            self.aborts += 1
+            self.status = 'aborted'
+            return {'status': 'aborted', 'num_sessions': self.num_sessions}
         raise AssertionError(f'unexpected request {method} {path}')
 
 
