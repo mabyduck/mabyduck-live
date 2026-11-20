@@ -1,7 +1,7 @@
 import pytest
 from fakes import T0, Clock, FakeAPI
 
-import mabyduck_live as ml
+import mabyduck as ml
 
 
 @pytest.fixture
@@ -34,11 +34,12 @@ def make(api):
                                        session_minutes=session_minutes)
         made.append(experiment)
         clock = Clock()
-        with experiment._lock:
-            experiment._clock = clock
-            experiment._last_queue_low = T0
-            experiment._last_add = T0
-            experiment._last_feed_response = T0
+        autoscaler = experiment._autoscaler
+        with autoscaler._lock:
+            autoscaler._clock = clock
+            autoscaler._last_queue_low = T0
+            autoscaler._last_add = T0
+            autoscaler._last_feed_response = T0
         return api, experiment, clock
 
     yield make

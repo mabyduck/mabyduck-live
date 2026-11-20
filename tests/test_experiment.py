@@ -6,7 +6,7 @@ import threading
 import pytest
 from fakes import wait_for
 
-import mabyduck_live as ml
+import mabyduck as ml
 
 
 def urls(n=0):
@@ -29,7 +29,7 @@ def test_push_sends_each_slate_alone_with_its_files_inline(api, experiment, tmp_
         {'data': base64.b64encode(b'RIFFa').decode(), 'filename': 'a.wav'}, 'https://h/b.wav']
     assert slate['reference'] == {'data': base64.b64encode(b'RIFFr').decode(),
                                   'filename': 'ref.wav'}
-    assert set(slate['meta']) == {'n', ml.META_KEY}
+    assert set(slate['meta']) == {'n', ml.experiment.META_KEY}
 
 
 def test_push_sends_a_slate_group_only_when_set(api, experiment):
@@ -68,7 +68,7 @@ def test_push_returns_before_uploads_finish_and_uploads_in_parallel(api, experim
 
 
 def test_a_slate_that_fails_to_upload_fails_its_future(api, experiment, monkeypatch, tmp_path):
-    monkeypatch.setattr(ml, 'MAX_BACKLOG_BYTES', 4)
+    monkeypatch.setattr(ml.experiment, 'MAX_BACKLOG_BYTES', 4)
     path = tmp_path / 'a.wav'
     path.write_bytes(b'x' * 6)  # 8 bytes once base64-encoded.
     slate = ml.Slate(path, 'https://h/b.wav')
@@ -106,8 +106,6 @@ def test_changing_config_or_meta_after_push_leaves_the_slate_as_pushed(api, expe
     assert slate['meta']['pair'] == {'id': 1}
 
 
-
-
 def test_meta_that_is_not_plain_json_raises_at_push(api, experiment):
     class Int64:
         """Stands in for a numpy integer, which JSON can't encode."""
@@ -122,7 +120,7 @@ def test_meta_that_is_not_plain_json_raises_at_push(api, experiment):
 
 
 def test_push_waits_while_too_many_bytes_wait_to_upload(api, experiment, monkeypatch, tmp_path):
-    monkeypatch.setattr(ml, 'MAX_BACKLOG_BYTES', 4)
+    monkeypatch.setattr(ml.experiment, 'MAX_BACKLOG_BYTES', 4)
     path = tmp_path / 'a.wav'
     path.write_bytes(b'x' * 6)  # 8 bytes once base64-encoded.
     slate = ml.Slate(path, 'https://h/b.wav')
@@ -136,8 +134,6 @@ def test_push_waits_while_too_many_bytes_wait_to_upload(api, experiment, monkeyp
     second.join(5)
     assert not second.is_alive()
     wait_for(lambda: len(api.queued) == 2)
-
-
 
 
 def test_interrupting_close_cancels_slates_not_yet_uploading(api, experiment):
@@ -159,16 +155,16 @@ def test_interrupting_close_cancels_slates_not_yet_uploading(api, experiment):
 
 
 def test_poll_returns_each_answer_once_then_the_feed_error(api, experiment, monkeypatch):
-    monkeypatch.setattr(ml, 'FEED_INTERVAL', 0)
+    monkeypatch.setattr(ml.experiment, 'FEED_INTERVAL', 0)
     futures = [experiment.push(urls(n)) for n in range(3)]
     for future in futures:
         future.result(timeout=5)
-    key = {body['slates'][0]['meta']['n']: body['slates'][0]['meta'][ml.META_KEY]
+    key = {body['slates'][0]['meta']['n']: body['slates'][0]['meta'][ml.experiment.META_KEY]
            for body in api.queued}
 
     def rated(n):
         return {'session_id': 's1', 'date_updated': '2026-11-04T12:00:00Z',
-                'meta': {'extra': {'n': n, ml.META_KEY: key[n]}}}
+                'meta': {'extra': {'n': n, ml.experiment.META_KEY: key[n]}}}
 
     api.feed = [
         {'results': [rated(0)], 'cursor': 'c1'},
@@ -189,21 +185,35 @@ def test_poll_returns_each_answer_once_then_the_feed_error(api, experiment, monk
 def test_a_slate_stays_pending_until_poll_returns_its_answer(api, experiment, monkeypatch):
     # A loop that runs while slates are pending would otherwise end before taking the last
     # answers.
-    monkeypatch.setattr(ml, 'FEED_INTERVAL', 0)
+    monkeypatch.setattr(ml.experiment, 'FEED_INTERVAL', 0)
     experiment.push(urls()).result(timeout=5)
-    key = api.queued[0]['slates'][0]['meta'][ml.META_KEY]
-    api.feed = [{'results': [{'meta': {'extra': {'n': 0, ml.META_KEY: key}}}], 'cursor': 'c1'}]
+    key = api.queued[0]['slates'][0]['meta'][ml.experiment.META_KEY]
+    api.feed = [{'results': [{'meta': {'extra': {'n': 0, ml.experiment.META_KEY: key}}}], 'cursor': 'c1'}]
     wait_for(lambda: experiment._fetched == 'c1')
     assert experiment.pending == 1
     assert len(experiment.poll()) == 1
     assert experiment.pending == 0
 
 
+def test_a_slate_s_id_comes_back_as_its_answer_s_id(api, experiment, monkeypatch):
+    monkeypatch.setattr(ml.experiment, 'FEED_INTERVAL', 0)
+    experiment.push(ml.Slate('https://h/a.wav', 'https://h/b.wav', id='pair-7')).result(timeout=5)
+    experiment.push(urls(1)).result(timeout=5)
+    with_id, without_id = (dict(body['slates'][0]['meta']) for body in api.queued)
+    # The server returns its own number as the id, with the pushed meta under `extra`.
+    api.feed = [{'results': [{'id': 501, 'meta': {'extra': with_id}},
+                             {'id': 502, 'meta': {'extra': without_id}}], 'cursor': 'c1'}]
+    wait_for(lambda: experiment._fetched == 'c1')
+    answers = experiment.poll()
+    assert [answer['id'] for answer in answers] == ['pair-7', 502]
+    assert [answer['meta']['extra'] for answer in answers] == [{}, {'n': 1}]
+
+
 def test_poll_raises_once_the_experiment_is_aborted(api, monkeypatch):
     # Raters mid-session keep rating after an abort, so the feed is read until their sessions have
     # ended, here at once.
-    monkeypatch.setattr(ml, 'FEED_INTERVAL', 0)
-    monkeypatch.setattr(ml, 'STATUS_INTERVAL', 0)
+    monkeypatch.setattr(ml.experiment, 'FEED_INTERVAL', 0)
+    monkeypatch.setattr(ml.experiment, 'STATUS_INTERVAL', 0)
     api.status = 'aborted'
     api.feed = [{'results': [{'meta': {'extra': {'n': 0}}}], 'cursor': 'c1'}]
     with ml.LiveExperiment(api, 'x1', 'j1', session_minutes=0) as experiment:
@@ -216,8 +226,8 @@ def test_poll_raises_once_the_experiment_is_aborted(api, monkeypatch):
 def test_poll_keeps_answers_after_abort_then_raises(api, monkeypatch):
     # The feed thread may be mid-request when abort() runs, so two replies are scripted: the
     # first ends that request, and the second follows the status check that finds the abort.
-    monkeypatch.setattr(ml, 'FEED_INTERVAL', 0)
-    monkeypatch.setattr(ml, 'STATUS_INTERVAL', 0)
+    monkeypatch.setattr(ml.experiment, 'FEED_INTERVAL', 0)
+    monkeypatch.setattr(ml.experiment, 'STATUS_INTERVAL', 0)
     with ml.LiveExperiment(api, 'x1', 'j1', session_minutes=0) as experiment:
         experiment.abort()
         assert api.aborts == 1
@@ -231,7 +241,7 @@ def test_poll_keeps_answers_after_abort_then_raises(api, monkeypatch):
 
 
 def test_poll_raises_once_the_experiment_is_in_error(api, monkeypatch):
-    monkeypatch.setattr(ml, 'STATUS_INTERVAL', 0)
+    monkeypatch.setattr(ml.experiment, 'STATUS_INTERVAL', 0)
     api.status = 'error'
     with ml.LiveExperiment(api, 'x1', 'j1', session_minutes=5) as experiment:
         wait_for(lambda: experiment._error is not None)
@@ -240,7 +250,7 @@ def test_poll_raises_once_the_experiment_is_in_error(api, monkeypatch):
 
 
 def test_a_bad_answer_time_keeps_the_feed_and_other_failures_raise_error(make, monkeypatch):
-    monkeypatch.setattr(ml, 'FEED_INTERVAL', 0)
+    monkeypatch.setattr(ml.experiment, 'FEED_INTERVAL', 0)
     api, experiment, clock = make()
 
     def rated(n, when):
@@ -262,8 +272,8 @@ def test_close_stops_the_threads_and_refuses_pushes(api):
     experiment = ml.LiveExperiment(api, 'x1', 'j1', autoscale=autoscale, session_minutes=5)
     experiment.push(urls()).result(timeout=5)
     experiment.close()
-    experiment._scaler.join(5)
-    assert not experiment._scaler.is_alive()
+    experiment._autoscaler._thread.join(5)
+    assert not experiment._autoscaler._thread.is_alive()
     api.done.set()  # Returns the feed request the fake is holding.
     experiment._reader.join(5)
     assert not experiment._reader.is_alive()

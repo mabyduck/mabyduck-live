@@ -3,7 +3,7 @@
 import threading
 import time
 
-import mabyduck_live as ml
+import mabyduck as ml
 
 T0 = 1_800_000_000.0  # An arbitrary start time, in seconds since the epoch.
 
@@ -19,7 +19,7 @@ class FakeAPI(ml.Client):
     """
 
     def __init__(self):
-        super().__init__(api_key='key', project='p1')
+        super().__init__(api_key='key', project_id='p1')
         self.num_sessions = 2
         self.session_minutes = 5
         self.status = 'active'

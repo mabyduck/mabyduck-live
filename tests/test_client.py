@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 import requests
 
-import mabyduck_live as ml
+import mabyduck as ml
 
 
 def response(status, content=b'', headers=None):
@@ -40,13 +40,13 @@ def transport():
 @pytest.fixture
 def sleeps(monkeypatch):
     sleeps = []
-    monkeypatch.setattr(ml.time, 'sleep', sleeps.append)
+    monkeypatch.setattr(ml.client.time, 'sleep', sleeps.append)
     return sleeps
 
 
 @pytest.fixture
 def client(transport, monkeypatch):
-    client = ml.Client(api_key='k', project='p', base_url='http://test')
+    client = ml.Client(api_key='k', project_id='p', base_url='http://test')
     monkeypatch.setattr(client._http, 'request', transport)
     return client
 
@@ -81,7 +81,7 @@ def test_a_success_that_is_not_json_is_retried(client, transport, sleeps):
 
 def test_a_launch_left_as_a_draft_raises(api, monkeypatch):
     # Out of credits: the API creates the experiment, then leaves it a draft.
-    monkeypatch.setattr(ml.time, 'sleep', lambda seconds: None)
+    monkeypatch.setattr(ml.client.time, 'sleep', lambda seconds: None)
     api.statuses = ['pending', 'draft']
     with pytest.raises(ml.Error, match='did not launch'):
         api.launch_live_experiment('pairwise_audio', name='n', question='q', rater_pool='p',
@@ -102,7 +102,7 @@ def test_launch_with_autoscale_opens_two_sessions_and_allows_the_budget_at_once(
     with api.launch_live_experiment(
             'pairwise_audio', name='n', question='q', rater_pool='p', session_minutes=5,
             autoscale=ml.Autoscale(max_sessions=50)) as experiment:
-        assert experiment._autoscale.max_sessions == 50
+        assert experiment._autoscaler.settings.max_sessions == 50
     assert api.created['job']['num_sessions'] == 2
     assert api.created['job']['strategy'] == {'type': 'live', 'shift_minutes': 5,
                                               'concurrent_raters': 50}
@@ -123,7 +123,7 @@ def test_launch_assumes_the_experiment_type_s_time_per_slate_unless_given(api):
     for kind, given, expected in cases:
         autoscale = ml.Autoscale(max_sessions=10, seconds_per_slate=given)
         with api.launch_live_experiment(kind, autoscale=autoscale, **common) as experiment:
-            assert experiment._autoscale.seconds_per_slate == expected
+            assert experiment._autoscaler.settings.seconds_per_slate == expected
 
 
 def test_launch_rejects_conflicting_settings(api):
@@ -146,11 +146,11 @@ def test_paths_are_uploaded_and_urls_pass_through(tmp_path):
     path = tmp_path / 'a.wav'
     path.write_bytes(b'RIFF')
     upload = {'data': base64.b64encode(b'RIFF').decode(), 'filename': 'a.wav'}
-    assert ml._upload(str(path)) == upload
-    assert ml._upload(path) == upload
-    assert ml._upload('https://h/x.wav') == 'https://h/x.wav'
+    assert ml.experiment._upload(str(path)) == upload
+    assert ml.experiment._upload(path) == upload
+    assert ml.experiment._upload('https://h/x.wav') == 'https://h/x.wav'
     with pytest.raises(FileNotFoundError):
-        ml._upload('C:\\x.wav')  # A drive letter is not a URL scheme.
+        ml.experiment._upload('C:\\x.wav')  # A drive letter is not a URL scheme.
 
 
 def test_stimuli_with_the_same_name_are_refused():
@@ -159,3 +159,16 @@ def test_stimuli_with_the_same_name_are_refused():
     with pytest.raises(ValueError):
         ml.Slate(Path('a/utt1.wav'), 'https://h/b/utt1.mp3?v=2')
     ml.Slate('a/utt1.wav', 'https://h/utt2.wav')
+
+
+def test_launch_files_the_config_under_the_type_s_name(api):
+    common = dict(name='n', question='q', rater_pool='p', sessions=2)
+    cases = [('pairwise_image', 'pairwiseImage'), ('mushra', 'mushra'),
+             ('multi_acr_video', 'multiAcrVideo')]
+    for kind, key in cases:
+        with api.launch_live_experiment(kind, config={'allowTie': False}, **common):
+            pass
+        assert api.created['experiment']['config'] == {key: {'allowTie': False}}
+    with api.launch_live_experiment('pairwise_image', **common):
+        pass
+    assert 'config' not in api.created['experiment']

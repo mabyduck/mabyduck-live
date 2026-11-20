@@ -2,36 +2,87 @@
 
 In a live experiment, your code pushes comparisons to Mabyduck's human raters as it produces them. Each answer comes back a few seconds after a rater gives it. You can use the answers in a training loop, or in an evaluation running alongside training.
 
+Here is a complete script, which is also in `example.py`:
+
+```python
+import time
+from pathlib import Path
+
+import mabyduck
+
+client = mabyduck.Client(
+    api_key='API_KEY',
+    project_id='PROJECT_ID',
+)
+
+experiment = client.launch_live_experiment(
+    type='pairwise_image',
+    name='Live example',
+    question='Which image do you prefer?',
+    config={
+        'mode': 'side-by-side',
+        'scaleToFit': True,
+        'allowTie': False,
+    },
+    rater_pool='POOL_ID',
+    autoscale=mabyduck.Autoscale(max_sessions=20),
+)
+
+dirs = [d for d in Path('images').iterdir() if d.is_dir()]
+
+for idx, dir in enumerate(dirs):
+    experiment.push(
+        mabyduck.Slate(
+            dir / 'model_a.png',
+            dir / 'model_b.png',
+            id=idx,
+        )
+    )
+
+while experiment.pending:
+    for answer in experiment.poll():
+        print(
+            answer['id'],
+            {
+                rating['condition']: rating['score'] for rating in answer['ratings']
+            }
+        )
+
+    time.sleep(5)
+
+experiment.abort()
+```
+
 Live experiments are still a prototype, so expect some problems. The client will also change as we develop it. Please tell us about anything that goes wrong.
 
 | File | Contents |
 | --- | --- |
-| `example.py` | A short working script. Read it first. |
-| `mabyduck_live.py` | The client. Copy it into your project. It needs Python 3.10 or later and `requests`. |
+| `example.py` | The script above. |
+| `mabyduck/` | The client. Copy the folder into your project. It needs Python 3.10 or later and `requests`. |
 
 ## Running the example
 
-The script launches a pairwise image experiment and pushes a pair of images every 5 seconds. It prints each answer as it arrives. An answer of `{'model_a': 1.0, 'model_b': -1.0}` means the rater preferred `model_a.png`. After the last answer, the script aborts the experiment.
+The script launches a pairwise image experiment and pushes a pair of images for each folder under `images/`, numbering the pairs from 0. It prints each answer as it arrives, with the number of its pair. An answer of `3 {'model_a': 1.0, 'model_b': -1.0}` means the rater of pair 3 preferred `model_a.png`. After the last answer, the script aborts the experiment.
 
-1. Install `requests`, then set your API key and project id:
+1. Install `requests`:
 
     ```bash
     pip install requests
-    export MABYDUCK_API_KEY=...   # a project API key, from the project's settings in the app
-    export MABYDUCK_PROJECT=...   # the project id, from the project's URL in the app
     ```
 
-2. For a few prompts, put an image from each of two models in `images/<prompt>/model_a.png` and `images/<prompt>/model_b.png`.
+2. In `example.py`, replace `API_KEY` with a project API key, from the project's settings in the app, and `PROJECT_ID` with the project id, from the project's URL in the app.
 
-3. In `example.py`, replace `POOL_ID` with the id of a rater pool. Mabyduck recruits your raters from this pool. To list your project's pools, call:
+3. For a few prompts, put an image from each of two models in `images/<prompt>/model_a.png` and `images/<prompt>/model_b.png`.
+
+4. In `example.py`, replace `POOL_ID` with the id of a rater pool. Mabyduck recruits your raters from this pool. To list your project's pools, call:
 
     ```python
-    mabyduck_live.Client().request('GET', '/rater-pools/', params={'scope': 'available'})
+    client.request('GET', '/rater-pools/', params={'scope': 'available'})
     ```
 
     Paid raters come from pools of the type `crowd`.
 
-4. Run `python example.py`.
+5. Run `python example.py`.
 
 If the launch fails with `Strategy 'live' is not supported`, live experiments are switched off for your account. Ask us to switch them on.
 
@@ -74,7 +125,7 @@ When you change the type, remove the example's `config`. Its settings are for pa
 
 ### More in the docstrings
 
-The docstrings in `mabyduck_live.py` describe:
+The docstrings in `mabyduck/` describe:
 
 - attaching your own data to a slate
 - keeping each rater to a single group of slates
