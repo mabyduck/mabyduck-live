@@ -172,3 +172,32 @@ def test_launch_files_the_config_under_the_type_s_name(api):
     with api.launch_live_experiment('pairwise_image', **common):
         pass
     assert 'config' not in api.created['experiment']
+
+
+def test_launch_without_a_pool_uses_the_top_crowd_pool_for_its_type_and_language(api):
+    with api.launch_live_experiment('pairwise_video', name='n', question='q', sessions=2,
+                                    language='fr'):
+        pass
+    assert api.pool_queries == [{'scope': 'available', 'type': 'crowd',
+                                 'experiment_type': 'pairwise_video', 'language': 'fr'}]
+    assert api.created['job']['rater_pool_id'] == 'top'
+
+
+def test_the_default_pool_is_for_english_unless_a_language_is_given(api):
+    assert api.default_rater_pool('acr_image') == 'top'
+    assert api.pool_queries[0]['language'] == 'en'
+
+
+def test_launch_with_a_pool_does_not_look_one_up(api):
+    with api.launch_live_experiment('pairwise_audio', name='n', question='q', rater_pool='mine',
+                                    sessions=2):
+        pass
+    assert api.pool_queries == []
+    assert api.created['job']['rater_pool_id'] == 'mine'
+
+
+def test_launch_without_a_pool_fails_before_creating_anything_if_none_fits(api):
+    api.pools = []
+    with pytest.raises(ml.Error, match='no crowd rater pool'):
+        api.launch_live_experiment('pairwise_audio', name='n', question='q', sessions=2)
+    assert api.created is None

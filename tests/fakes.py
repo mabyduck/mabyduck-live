@@ -29,6 +29,8 @@ class FakeAPI(ml.Client):
         self.fail_add: int | str | None = None
         self.aborts = 0  # Abort requests received.
         self.created: dict | None = None
+        self.pools: list[dict] = [{'id': 'top'}, {'id': 'second'}]  # By priority, highest first.
+        self.pool_queries: list[dict] = []  # The query parameters of each pool list request.
         self.feed: list = []
         self.since: list = []  # The cursor each scripted feed request sent.
         self.done = threading.Event()
@@ -66,6 +68,10 @@ class FakeAPI(ml.Client):
                 with self.lock:
                     self.in_flight -= 1
             return None
+        if path == '/rater-pools/':
+            assert method == 'GET'
+            self.pool_queries.append(params)
+            return self.pools
         if path == '/workflows/create/':
             assert retries == 0, 'launching must never be retried'
             self.created = body

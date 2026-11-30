@@ -23,7 +23,6 @@ experiment = client.launch_live_experiment(
         'scaleToFit': True,
         'allowTie': False,
     },
-    rater_pool='POOL_ID',
     autoscale=mabyduck.Autoscale(max_sessions=20),
 )
 

@@ -25,6 +25,8 @@ from .experiment import LiveExperiment
 MAX_RATE_LIMITED = 30
 # The client's launch timeout for a new experiment, in seconds.
 LAUNCH_WAIT = 120.0
+# Mabyduck runs an experiment in this language unless told otherwise.
+DEFAULT_LANGUAGE = 'en'
 # The client ends an error with this advice when a new experiment may still launch.
 CHECK_THE_APP = ('Check it in the app before launching another, and abort it there (free before '
                  'it launches) or reattach to it with live_experiment().')
@@ -56,7 +58,8 @@ class Client:
         self._http = requests.Session()
         self._http.headers['Authorization'] = f'Api-Key {self.api_key}'
 
-    def launch_live_experiment(self, type: str, *, name: str, question: str, rater_pool: str,
+    def launch_live_experiment(self, type: str, *, name: str, question: str,
+                               rater_pool: str | None = None,
                                session_minutes: float = 10, sessions: int | None = None,
                                concurrent_raters: int | None = None, title: str | None = None,
                                introduction: str | None = None, language: str | None = None,
@@ -72,9 +75,8 @@ class Client:
             type: The experiment type, such as `'pairwise_audio'`.
             name: The experiment's name in the app.
             question: Raters answer this question by default.
-            rater_pool: Mabyduck recruits raters from the pool with this id. To list the
-                project's pools, call
-                `request('GET', '/rater-pools/', params={'scope': 'available'})`.
+            rater_pool: Mabyduck recruits raters from the pool with this id. Defaults to the
+                first pool `default_rater_pool()` returns.
             session_minutes: The length of each session in minutes, at most 30. Defaults to 10.
                 Mabyduck pays each rater for a full session.
             sessions: The number of paid sessions to open at launch. With `autoscale`, the
@@ -108,6 +110,8 @@ class Client:
                 limit. When Mabyduck may still launch and bill the experiment, the client says
                 so in the error message. Check the app before launching again.
         """
+        if rater_pool is None:
+            rater_pool = self.default_rater_pool(type, language=language)
         experiment = {'type': type, 'name': name, 'question': question, 'title': title,
                       'introduction': introduction, 'language': language}
         if config is not None:
@@ -157,6 +161,30 @@ class Client:
         self._wait_for_launch(experiment_id, job_id)
         return LiveExperiment(self, experiment_id, job_id, autoscale=autoscale,
                               session_minutes=session_minutes)
+
+    def default_rater_pool(self, type: str, *, language: str | None = None) -> str:
+        """Finds the crowd pool that an experiment launched without `rater_pool` uses.
+
+        Args:
+            type: The experiment type, such as `'pairwise_audio'`.
+            language: The experiment's language code, such as `'fr'`. Defaults to English.
+
+        Returns:
+            The id of the highest-priority crowd pool open to this project that experiments of
+            this type and language can use.
+
+        Raises:
+            Error: The project has no such pool, or the request failed.
+        """
+        params = {'scope': 'available', 'type': 'crowd', 'experiment_type': type,
+                  'language': language or DEFAULT_LANGUAGE}
+        # The API lists pools by priority, highest first.
+        pools = self.request('GET', '/rater-pools/', params=params)
+        if not pools:
+            raise Error(f'This project has no crowd rater pool for {type!r} experiments in '
+                        f'language {params["language"]!r}. Ask Mabyduck to give the project '
+                        'access to one, or pass rater_pool.')
+        return pools[0]['id']
 
     def live_experiment(self, experiment_id: str, *, since: str | None = None) -> LiveExperiment:
         """Reattaches to an earlier live experiment, for example after a restart.

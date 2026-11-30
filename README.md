@@ -24,7 +24,6 @@ experiment = client.launch_live_experiment(
         'scaleToFit': True,
         'allowTie': False,
     },
-    rater_pool='POOL_ID',
     autoscale=mabyduck.Autoscale(max_sessions=20),
 )
 
@@ -74,17 +73,11 @@ The script launches a pairwise image experiment and pushes a pair of images for 
 
 3. For a few prompts, put an image from each of two models in `images/<prompt>/model_a.png` and `images/<prompt>/model_b.png`.
 
-4. In `example.py`, replace `POOL_ID` with the id of a rater pool. Mabyduck recruits your raters from this pool. To list your project's pools, call:
+4. Run `python example.py`.
 
-    ```python
-    client.request('GET', '/rater-pools/', params={'scope': 'available'})
-    ```
+Mabyduck recruits paid raters from its crowd pools. The client picks one that suits your experiment's type and language. To choose a pool yourself, pass its id as `rater_pool`.
 
-    Paid raters come from pools of the type `crowd`.
-
-5. Run `python example.py`.
-
-If the launch fails with `Strategy 'live' is not supported`, live experiments are switched off for your account. Ask us to switch them on.
+If the launch fails with `Strategy 'live' is not supported`, live experiments are switched off for your account. If it says the project has no crowd rater pool, the project can't recruit our raters yet. Either way, ask us to switch them on.
 
 ## Sessions and cost
 
