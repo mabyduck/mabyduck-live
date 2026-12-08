@@ -86,7 +86,9 @@ Raters work in time-boxed paid sessions (`session_minutes`, default `10`, max `3
 
 ## Slates and stimuli
 
-Each `mabyduck.Slate(*stimuli, id=..., reference=..., meta=...)` groups the stimuli rated together on one screen. `experiment.push()` accepts a single `Slate` or a list of slates and uploads files in the background without blocking.
+In Mabyduck, a **slate** is one unit of work shown to a rater on a single screen—for example, one image in an ACR task, a pair of images in a pairwise comparison, or a set of audio clips in a MUSHRA trial. Each slate you push is rated once.
+
+Build slates with `mabyduck.Slate(*stimuli, id=..., reference=..., meta=...)` and send them with `experiment.push()`, which accepts a single `Slate` or a list of slates and uploads files in the background without blocking.
 
 Key things to know:
 
