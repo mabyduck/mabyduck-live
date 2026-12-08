@@ -2,8 +2,6 @@
 
 Python client for **Mabyduck live experiments**—human evaluation loops where you launch an experiment first, push slates as your model generates them, and read rater answers seconds later via `poll()`. Raters always receive the newest slates in the queue so feedback stays on-policy as your model updates.
 
-> **Beta access:** Live experiments are enabled per project. If `launch_live_experiment()` fails with `Strategy 'live' is not supported` or reports no available crowd pool, contact Mabyduck to enable them.
-
 ## Installation
 
 Requires Python 3.10+.
