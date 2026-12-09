@@ -1,6 +1,6 @@
 # mabyduck-live
 
-Python client for **Mabyduck live experiments**—human evaluation loops where you launch an experiment first, push slates as your model generates them, and read rater answers seconds later via `poll()`. Raters always receive the newest slates in the queue so feedback stays on-policy as your model updates.
+Python client for **Mabyduck live experiments**—human evaluation loops where you launch an experiment first, push slates as your model generates them, and read rater answers seconds later.
 
 ## Installation
 
