@@ -1,6 +1,6 @@
 # mabyduck-live
 
-Python client for **Mabyduck live experiments**—human evaluation loops where you launch an experiment first, push slates as your model generates them, and read rater answers seconds later.
+Python client for Mabyduck live experiments. You launch an experiment, push slates as your model generates them, and read what raters said a few seconds later.
 
 ## Installation
 
@@ -117,4 +117,4 @@ The docstrings in [`mabyduck/`](mabyduck/) cover additional options including cu
 
 ## Full online RLHF example
 
-For a complete end-to-end online RLHF training loop built on `mabyduck-live`, see [JeremyIV/wine-glass-rlhf](https://github.com/JeremyIV/wine-glass-rlhf).
+For a complete end-to-end online RLHF training loop built on `mabyduck-live`, see [mabyduck/wine-glass-rlhf](https://github.com/mabyduck/wine-glass-rlhf).
