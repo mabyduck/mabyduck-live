@@ -93,7 +93,7 @@ Key things to know:
 - **Files or URLs:** Pass local file paths (up to 20 MB per file; common image, audio, and video formats) or `https://` URLs (your host must allow CORS).
 - **Condition labels:** Mabyduck labels each stimulus's rating with its filename stem, so stimuli on the same slate must have distinct stems.
 - **Shuffle pairs yourself:** Raters see stimuli in the exact order passed to `Slate(...)`.
-- **Keep `meta` blinded:** Optional JSON `meta` comes back under `answer['meta']['extra']`, but raters' browsers receive it too—don't put model or condition names in it.
+- **Keep `meta` blinded:** Optional JSON `meta` comes back under `answer['meta']['extra']`, but raters' browsers receive it too, so don't put model or condition names in it.
 
 ## Polling and resuming
 
