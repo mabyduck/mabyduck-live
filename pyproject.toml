@@ -2,6 +2,9 @@
 name = "mabyduck-live"
 dynamic = ["version"]
 description = "Python client for Mabyduck live experiments"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = ["requests"]
 
@@ -9,7 +12,7 @@ dependencies = ["requests"]
 dev = ["pytest", "pytest-timeout"]
 
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]

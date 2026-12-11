@@ -118,3 +118,7 @@ The docstrings in [`mabyduck/`](mabyduck/) cover additional options including cu
 ## Full online RLHF example
 
 For a complete end-to-end online RLHF training loop built on `mabyduck-live`, see [mabyduck/wine-glass-rlhf](https://github.com/mabyduck/wine-glass-rlhf).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
