@@ -9,10 +9,7 @@ from pathlib import Path
 
 import mabyduck
 
-client = mabyduck.Client(
-    api_key='API_KEY',
-    project_id='PROJECT_ID',
-)
+client = mabyduck.Client()  # Reads MABYDUCK_API_KEY and MABYDUCK_PROJECT.
 
 experiment = client.launch_live_experiment(
     type='pairwise_image',
@@ -26,13 +23,11 @@ experiment = client.launch_live_experiment(
     autoscale=mabyduck.Autoscale(max_sessions=20),
 )
 
-dirs = [d for d in Path('images').iterdir() if d.is_dir()]
-
-for idx, dir in enumerate(dirs):
+for idx, folder in enumerate(d for d in Path('images').iterdir() if d.is_dir()):
     experiment.push(
         mabyduck.Slate(
-            dir / 'model_a.png',
-            dir / 'model_b.png',
+            folder / 'model_a.png',
+            folder / 'model_b.png',
             id=idx,
         )
     )
